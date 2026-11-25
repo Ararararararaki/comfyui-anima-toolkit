@@ -1,4 +1,4 @@
-import { normalizeOutputGraph, isImageSaveType, type GraphNode, type Ref } from './outputGraph'
+import { normalizeOutputGraph, isImageSaveType, imageDependencyNodes, type GraphNode, type Ref } from './outputGraph'
 
 export interface LoraGenerationDetail {
   name: string
@@ -105,25 +105,7 @@ function generationGraph(workflow: unknown): Graph {
 function imageSpine(graph: Graph, rootId: string): { nodes: Set<string>; warnings: string[] } {
   const root = graph.get(rootId)
   if (!root || !['images', 'image'].some(key => reference(root.inputs[key]))) return { nodes: new Set(), warnings: ['保存节点未提供可核验的图像输入'] }
-  const visited = new Set<string>(), active = new Set<string>(), warnings: string[] = []
-  function visit(nodeId: string) {
-    if (active.has(nodeId)) { warnings.push('图像依赖包含循环'); return }
-    if (visited.has(nodeId)) return
-    if (visited.size >= 4096 || active.size >= 256) { warnings.push('图像依赖超过解析上限'); return }
-    const node = graph.get(nodeId)
-    if (!node) { warnings.push('图像依赖引用缺失节点'); return }
-    visited.add(nodeId)
-    const edges = Object.entries(node.inputs).flatMap(([name, value]) => {
-      const edge = reference(value)
-      return edge && (IMAGE_KEYS.has(name) || ['IMAGE', 'LATENT'].includes(node.inputTypes[name])) ? [edge] : []
-    })
-    if (edges.length > 1) { warnings.push('未记录图像分流的实际选择；更早阶段未补猜'); return }
-    active.add(nodeId)
-    for (const edge of edges) visit(edge.nodeId)
-    active.delete(nodeId)
-  }
-  visit(rootId)
-  return { nodes: visited, warnings: [...new Set(warnings)].slice(0, 64) }
+  return imageDependencyNodes(graph, rootId)
 }
 
 class GenerationParser {

@@ -148,7 +148,6 @@ export const galleryBrowserView = {
   async search(ui, options = {}) {
     const owner = ui.galleryController;
     const old = owner.legacy;
-
     ui.ensureBrowse();
     ui.saveBrowseProgress();
     ui.cancelBrowseRequest();
@@ -159,14 +158,26 @@ export const galleryBrowserView = {
     const snapshot = ui.browseSnapshot();
     const submittedInput = ui.queryInput?.value ?? ui.queryWidget?.value;
     ui.hideSuggestions();
-    if (!snapshot.query && ((snapshot.source === 'pixiv' && snapshot.filters.ranking !== true) || (snapshot.source === 'danbooru' && !ui.currentQuery()))) {
+    // 收藏模式自带查询范围（后端拼 ordfav:<uid>）：搜索框清空 + 没有筛选 token 时
+    // currentQuery() 是空串，但请求**照样有意义**（= 看全部收藏）。不豁免就会在
+    // 「清空筛选看全部收藏」这个动作上直接提示"请输入标签"并 return，点了没反应。
+    const favoritesScope = snapshot.extra?.favorites === true && String(snapshot.extra?.favoriteQuery || '').trim() !== '';
+    if (!snapshot.query && !favoritesScope && ((snapshot.source === 'pixiv' && snapshot.filters.ranking !== true) || (snapshot.source === 'danbooru' && !ui.currentQuery()))) {
       ui.setStatus(snapshot.source === 'pixiv' ? uiText(uiText("P站：请输入关键词后搜索", "Pixiv: enter keywords to search"), "Pixiv: enter keywords to search") : uiText(uiText("输入 Danbooru 标签后搜索", "Enter Danbooru tags to search"), "Enter Danbooru tags to search"));
       return;
     }
     const key = galleryBrowseKey(snapshot);
     const random = snapshot.source === 'danbooru' && /order:random/.test(ui.currentQuery());
     const progressStore = ui.browseStore();
-    const saved = !options.force && !random ? progressStore.load(key) : null;
+    // resetPage =「这是一次新查询 / 用户显式要回第一页」，force =「连来源页也重取」。
+    // 2026-10-19 修复：这里以前只认 force，于是 `resetPage` 是个**死选项** —— widget 里
+    // 十几处 `search({ resetPage: true })`（排序、筛选项、排除标签、换源、登录、初始搜索）
+    // 的"回第 1 页"意图全部落空，请求照样从 localStorage 里捞出上次的页（实测第 4 页）。
+    const wantsReset = options.resetPage === true;
+    const saved = !options.force && !wantsReset && !random ? progressStore.load(key) : null;
+    // 归零要连旧进度一起丢掉：否则下一次不带 resetPage 的搜索（如列数变化重取当前页）
+    // 会把刚刚被放弃的旧页重新捞回来。
+    if (wantsReset) progressStore.remove(key);
     const previous = ui.browseState;
     const state = new GalleryBrowseState({pageLimit:saved?.pageLimit || (snapshot.source === 'pixiv' ? 30 : Math.max(1, Number(ui.resolveLimit()) || 30)), pageNumbers:ui.pageMode(snapshot.source)});
     state.reset({key});
@@ -174,7 +185,7 @@ export const galleryBrowserView = {
       for (const r of saved.records || []) state.cursors.set(r.page, r.cursor);
       if (typeof saved.cursor === 'string') state.cursors.set(saved.page, saved.cursor);
     }
-    const target = saved && (state.pageNumbers || state.cursorFor(saved.page) !== undefined) ? saved.page : 1;
+    let target = saved && (state.pageNumbers || state.cursorFor(saved.page) !== undefined) ? saved.page : 1;
     const epoch = owner.epoch;
     const controller = new AbortController();
     owner.requestController = controller;
@@ -183,8 +194,150 @@ export const galleryBrowserView = {
     ui.grid?.setAttribute('aria-busy', 'true');
     const valid = () => !ui.disposed && epoch === owner.epoch;
     try {
-      const result = await fetchGalleryPage(ui, {...snapshot,page:target,cursor:state.cursorFor(target) ?? '',limit:state.pageLimit,force:!!options.force,allowFuzzy:target===1},controller.signal);
+      let result = await fetchGalleryPage(ui, {...snapshot,page:target,cursor:state.cursorFor(target) ?? '',limit:state.pageLimit,force:!!options.force,allowFuzzy:target===1},controller.signal);
       if (!valid()) return;
+      // 收藏模式的本地筛选会把整页滤空（命中率天然低）：这不是「已到底」。
+      // 先自动往后试几页，否则用户看到一片空且翻不动（G2）。
+      // 有 saved（localStorage 浏览记录）时同样会「本地筛空 + 非到底」（R1/R4）：
+      // 旧条件带 `!saved &&`，于是这条路径把旧图清空还说「已接着上次的位置浏览」。
+      if (!result.posts.length && result.exhausted === false && Number(result.localExcluded) > 0) {
+        const basePage = target;
+        const baseResult = result;
+        for (let attempt = 1; attempt <= 3 && result.exhausted === false && !result.posts.length; attempt += 1) {
+          const nextPage = basePage + attempt;
+          if (!state.pageNumbers && state.cursorFor(nextPage) === undefined) break;
+          const probe = await fetchGalleryPage(ui, {...snapshot,page:nextPage,cursor:state.cursorFor(nextPage) ?? '',limit:state.pageLimit,allowFuzzy:false},controller.signal);
+          if (!valid()) return;
+          state.putPage(nextPage,{...probe,cursor:probe.cursor ?? state.cursorFor(nextPage) ?? '',exhausted:probe.exhausted ?? !probe.posts.length});
+          result = probe;
+          target = nextPage;
+        }
+        // 首轮探测页也要入缓存，否则回翻第 1 页还得重发请求（R7）。
+        if (target !== basePage) state.putPage(basePage, {...baseResult, cursor:baseResult.cursor ?? state.cursorFor(basePage) ?? '', exhausted:false});
+        // 收藏模式也走这里，但收尾文案要换（见下）：本地筛掉整页时"保留原图、可继续翻"是既有
+        // 契约（tests/test_gallery_page_fetch.mjs:305 钉住了 posts 保留 + "没有符合筛选"），
+        // 唯一的问题是老文案不说是哪个筛选词、也没有出路 —— 那两处在这个分支里补齐。
+        if (!result.posts.length && ui.posts.length) {
+          // 找了几页仍无命中：保留原图与位置，但本页不记成末页，下一页/滚动仍可继续。
+          state.putPage(target,{...result,cursor:result.cursor ?? state.cursorFor(target) ?? '',exhausted:false});
+          ui.page = target;
+          if (typeof ui.renderPagination === 'function') ui.renderPagination();
+          // 探测结果必须提交：否则「继续看下一页」会用上次成功的旧快照（丢掉筛选词），
+          // 而 browseActive() 依赖 ui.browseState，不提交就点了没反应（B11a/b/c）。
+          ui.browseState = state;
+          ui._browseProgressStore = progressStore;
+          ui._browseSnapshot = {...snapshot, query: result.query};
+          ui._browseRandom = random;
+          state.setVisiblePage(target);
+          ui.settings.activeCategory = '';
+          ui.pixivDetail = null;
+          ui.sourcePool = null;
+          ui._searchSnapshot = null;
+          ui.pixivReturnAnchor = null;
+          ui.fillMoreExhausted = false;
+          ui.syncReturnButton();
+          ui.saveSettings();
+          // 收藏模式：说清"筛的是哪个词"，并给一键清空筛选的出路（旧文案只报"没结果"，用户
+          // 完全看不出是搜索框里的词把收藏滤空了）。非收藏模式逐字保持原句。
+          if (snapshot.extra?.favorites === true) {
+            const filterText = String(snapshot.query || '').trim();
+            ui.setStatus(
+              filterText
+                ? uiText(`本页没有符合筛选条件的收藏（筛的是「${filterText}」），已保留原来的图片和位置；可以继续看下一页，或清空筛选看全部收藏`, `No favorites match the filters on this page (filtering by "${filterText}"). Previous images and position kept; continue to the next page, or clear the filter to see all favorites.`)
+                : uiText("本页没有符合筛选条件的收藏，已保留原来的图片和位置；可以继续看下一页", "No favorites match the filters on this page. Previous images and position kept; continue to the next page."),
+              'warning',
+              filterText ? {
+                label: uiText('清空筛选看全部收藏', 'Clear filters, show all favorites'),
+                onClick: () => {
+                  ui.setQuery?.('');
+                  if (typeof ui.syncQueryWidget === 'function') ui.syncQueryWidget();
+                  void ui.search({resetPage: true, force: true});
+                },
+              } : null,
+            );
+            return;
+          }
+          ui.setStatus(uiText(uiText("本页没有符合筛选条件的图片，已保留原来的图片和位置；可以继续看下一页", "No images match the filters on this page. Previous images and position kept; continue to the next page."), "No images match the filters on this page. Previous images and position kept; continue to the next page."), 'warning');
+          return;
+        }
+      }
+      // ── 「我的收藏」+ 0 结果（2026-10-19 修复）──────────────────────────────────────────
+      // 这是**合法空集**（账号里确实没有匹配的收藏），不是"这一页恰好没结果"。旧实现落到下面的
+      // 通用分支：①保留上一页卡片（用户以为那些就是收藏）②页码停在旧值「第 4 页」
+      // ③只说"这一页没有结果"，看不出是搜索框里的筛选词把收藏滤空了。
+      // 实测复现：筛选词 elaina_(majo_no_tabiabi) + 账号 7 张收藏（无一带该标签）⇒ 0 结果。
+      if (snapshot.extra?.favorites === true && !result.posts.length) {
+        // 收藏总数**未知时不能写数字**：以前 `Number(ui.favoriteTotal) || 0` 会把"没读到"
+        // 说成"你的 0 张收藏里没有匹配…"——用户会以为自己收藏被清空了。
+        const rawTotal = ui.favoriteTotal;
+        const collected = typeof rawTotal === "number" && Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : null;
+        const filterText = String(snapshot.query || '').trim();
+        // 收藏范围本身就是一个"查询"：有筛选词时是「收藏 ∩ 筛选词」，没筛选词时是「全部收藏」。
+        const reason = filterText
+          ? (collected === null
+            ? uiText(`你的收藏里没有匹配「${filterText}」的图（收藏总数这次没读到）—— 搜索框的筛选词会在收藏范围上再过滤一遍`, `None of your favorites match "${filterText}" (the favorite count could not be read this time) — the search box filters on top of the favorite scope`)
+            : uiText(`你的 ${collected} 张收藏里没有匹配「${filterText}」的图 —— 搜索框的筛选词会在收藏范围上再过滤一遍`, `None of your ${collected} favorites match "${filterText}" — the search box filters on top of the favorite scope`))
+          : (collected === 0
+            ? uiText(`账号里还没有收藏（0 张）—— 在任意 D站 卡片的 ☆ 上点一下就能收藏到账号`, `This account has no favorites yet (0) — click ☆ on any Danbooru card to favorite it`)
+            : (collected === null
+              ? uiText(`收藏范围这次没有返回任何卡片（收藏总数没读到）—— 可以点「重试」再拉一次`, `The favorite scope returned no cards this time (the favorite count could not be read) — try again`)
+              : uiText(`账号里记着 ${collected} 张收藏，但这次请求没有返回任何卡片 —— 可以点「重试」再拉一次`, `The account has ${collected} favorites, but this request returned no cards — try again`)));
+        try {
+          // 探测（本地筛空的降级路径）可能把 target 推到第 2..4 页。合法空集必须回到第 1 页：
+          // 显示"你的 N 张收藏里没有匹配…"却把页码停在「第 4 页」是自相矛盾的误导。
+          target = 1;
+          state.putPage(target, {...result, cursor: result.cursor ?? state.cursorFor(target) ?? '', exhausted: result.exhausted ?? true});
+        } catch {
+          // 缓存上限兜不住（极少见）：退到单页状态，保证页码能落在 1 而不是停在旧值。
+          state.reset({key});
+          target = 1;
+          state.putPage(1, {...result, cursor: result.cursor ?? '', exhausted: true});
+        }
+        // 提交状态是必须的：不提交 ⇒ browseActive() 为假、页码继续用旧 state.visiblePage，
+        // 且「继续看下一页」还会拿上一次成功的旧快照（丢掉筛选词）。
+        ui.browseState = state;
+        ui._browseProgressStore = progressStore;
+        ui._browseSnapshot = {...snapshot, query: result.query};
+        ui._browseRandom = random;
+        state.setVisiblePage(target);
+        // 页码显式落到 target：不能只依赖 renderPagination 回写（它在重建卡片之后才跑，
+        // 中间任何一次读 ui.page 的地方都会看到旧页码「第 4 页」）。
+        ui.page = target;
+        ui.settings.activeCategory = '';
+        ui.pixivDetail = null;
+        ui.sourcePool = null;
+        ui._searchSnapshot = null;
+        ui.pixivReturnAnchor = null;
+        ui.fillMoreExhausted = result.exhausted !== false;
+        ui.syncReturnButton?.();
+        ui.saveSettings();
+        // 清掉上一页残留卡片：合法 0 结果不能留着上一组图当"你的收藏"。
+        ui.showBrowseWindow(target, {preserve: false, append: false});
+        // 网格里的空态占位也写成人话，跟状态条一致（原来只会显示"没有可显示的图片"）。
+        const emptyNode = ui.grid?.querySelector?.('.adg-empty');
+        if (emptyNode) emptyNode.textContent = reason;
+        ui.setStatus(
+          // 只有真读到总数才报张数；没读到就不许编一个"0 张"出来。
+          filterText
+            ? (collected === null ? `${reason}。点「清空筛选看全部收藏」可看全部收藏。` : `${reason}。点「清空筛选看全部收藏」可看全部 ${collected} 张。`)
+            : reason,
+          'warning',
+          // 可操作出路：一键清空筛选词并重新在收藏范围内搜索（不是让用户自己去找搜索框）。
+          filterText ? {
+            label: uiText('清空筛选看全部收藏', 'Clear filters, show all favorites'),
+            onClick: () => {
+              ui.setQuery?.('');
+              if (typeof ui.syncQueryWidget === 'function') ui.syncQueryWidget();
+              void ui.search({resetPage: true, force: true});
+            },
+          } : {
+            // 没有筛选词却 0 结果（且总数已知/未知两种情况）：给"重试"，不然用户只能干等。
+            label: uiText('重试', 'Retry'),
+            onClick: () => { void ui.search({resetPage: true, force: true}); },
+          },
+        );
+        return;
+      }
       if (!saved?.anchor && !result.posts.length && ui.posts.length && result.exhausted !== false) {
         ui.setStatus(uiText(uiText("这一页没有结果，已保留原来的图片和位置；可以重试或从头看", "No results on this page. Previous images and position kept; retry or start over."), "No results on this page. Previous images and position kept; retry or start over."), 'warning');
         return;

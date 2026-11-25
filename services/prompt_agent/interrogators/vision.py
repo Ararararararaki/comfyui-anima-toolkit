@@ -9,6 +9,7 @@ from ..errors import AgentError
 from ..profiles import ProfileRegistry
 from ..protocol import object_schema, parse_response
 from ..providers import OpenAICompatibleProvider
+from ..dsh_agent import prompt_provider
 
 OBSERVATION_SCHEMA = object_schema({
     "caption": {"type": "string"},
@@ -47,7 +48,7 @@ async def interrogate_vision(image: bytes, options: dict, config: dict, *, sessi
     if not isinstance(instruction, str):
         raise AgentError("视觉反推补充指令必须是文字。")
     profile = ProfileRegistry().get(options.get("profile") or "anima")
-    provider = OpenAICompatibleProvider(dict(config))
+    provider = prompt_provider(dict(config), OpenAICompatibleProvider)
     provider.require_model_match = bool(options.get("vision_model", "").strip())
     provider.bind_session(session_id or "visual-interrogation")
     messages = [

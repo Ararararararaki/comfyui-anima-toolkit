@@ -1,6 +1,6 @@
 import { uiText } from "./anima_node_i18n.js";
 import { installDOMWidgetSizeSync } from "./anima_dom_widget_size_sync.js";
-import { AgentConnectionEditor } from "./anima_prompt_agent_connections.js";
+import { AgentConnectionEditor, connectionDisplayName } from "./anima_prompt_agent_connections.js";
 
 const NODE_NAME = "TkPromptAgent";
 const SESSION_OWNERS = new Map();
@@ -9,9 +9,19 @@ const MODES = () => [["create", uiText("创作", "Create")], ["modify", uiText("
 // 扩写 skill 下拉里固定追加的「管理」哨兵值，选中它不写节点值、只打开管理面板
 const MANAGE_SKILLS_VALUE = "__manage__";
 const INPUT_NAMES = ["profile", "mode", "current_prompt", "user_instruction", "execution", "session_id", "preset", "custom_instructions", "locked_sections", "edit_scope", "approved_prompt", "agent_response", "approved_profile", "interrogation_source", "interrogation_image", "interrogation_action", "interrogation_options", "generation_strategy"];
-const GENERATION_STRATEGIES = () => [["direct", uiText("快速直写", "Direct writing")], ["guided", uiText("按流程创作", "Guided creation")], ["native", uiText("DSH 原生", "DSH native")]];
+const GENERATION_STRATEGIES = () => [["direct", uiText("快速直写", "Direct writing")], ["guided", uiText("按流程创作", "Guided creation")], ["native", uiText("DSH Agent", "DSH Agent")]];
 const CONNECTION_FIELDS = ["base_url", "model", "api_key", "api_key_env", "clear_api_key"];
-const IMAGE_SOURCES = () => [["local-wd14", uiText("本地 WD14", "Local WD14")], ["pixai-online", uiText("PixAI 在线", "PixAI online")], ["toriigate-online", uiText("ToriiGate 在线", "ToriiGate online")], ["workbuddy-vision", uiText("WorkBuddy 看图", "WorkBuddy vision")]];
+const IMAGE_SOURCES = () => [["local-wd14", uiText("本地 WD14", "Local WD14")], ["pixai-online", uiText("PixAI 在线", "PixAI online")], ["toriigate-online", uiText("ToriiGate 在线", "ToriiGate online")], ["workbuddy-vision", uiText("所选模型看图", "Use selected vision model")]];
+const REFERENCE_FOCUSES = () => [
+  ["full", uiText("完整提取", "Full caption"), uiText("描述人物、姿势、背景、镜头和光线。", "Describe people, poses, setting, camera and light.")],
+  ["replacement", uiText("换人物", "Replace characters"), uiText("保留原图镜头、姿势、背景和光线。可按画面位置指定多个角色。", "Keep the camera, poses, setting and lighting. Specify multiple people by their positions.")],
+  ["composition", uiText("只取构图", "Composition only"), uiText("提取机位、取景、透视、人物位置和姿势。", "Extract camera, framing, perspective, placement and pose.")],
+  ["character", uiText("只取人物", "Character only"), uiText("提取角色身份、发型、眼睛与辨识配饰。", "Extract identity, hair, eyes and distinctive accessories.")],
+  ["clothes", uiText("只取服装", "Clothing only"), uiText("提取剪裁、层次、材质与穿法。", "Extract cuts, layers, materials and styling.")],
+  ["expression", uiText("只取表情", "Expression only"), uiText("提取表情、视线和头部角度。", "Extract expression, gaze and head angle.")],
+  ["background", uiText("只取背景", "Background only"), uiText("提取环境、物件和远近层次。", "Extract environment, objects and depth.")],
+  ["light", uiText("只取光影", "Lighting only"), uiText("提取光源、光向、阴影和材质反光。", "Extract light sources, direction, shadows and material reflections.")],
+];
 
 function presetDisplayName(item) {
   const entries = {default:['默认创作助手','Default creation assistant'], concise:['精简有效','Concise and effective'], interaction:['人物与环境互动','Character and environment interaction']};
@@ -83,6 +93,12 @@ function field(label, control, className = "") {
 function detail(title) {
   const item = element("details", "tk-pa-details");
   item.append(element("summary", "", title));
+  return item;
+}
+
+function settingsGroup(title) {
+  const item = element("section", "tk-pa-settings-section tk-pa-settings-group");
+  item.append(element("h3", "tk-pa-settings-heading", title));
   return item;
 }
 
@@ -280,7 +296,7 @@ export class PromptAgentUI {
         this.invalidate();
         this.loadPresetEditor();
         this.renderWorkflow();
-        if (id === "native") void this.refreshNativeMeta();
+        if (this.usesLegacyNative()) void this.refreshNativeMeta();
       };
       const button = this.button(label, choose, "tk-pa-strategy");
       button.dataset.nativeStrategy = "true";
@@ -312,8 +328,8 @@ export class PromptAgentUI {
     for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "wheel", "keydown", "keyup", "contextmenu"]) {
       root.addEventListener(type, (event) => event.stopPropagation(), type === "wheel" ? { passive: true } : undefined);
     }
-    this.dom.imageSettings = element("div", "tk-pa-settings-section");
-    const toolbar = element("div", "tk-pa-toolbar");
+    this.dom.imageSettings = settingsGroup(uiText("反推与过滤", "Captioning and filters"));
+    const toolbar = element("div", "tk-pa-toolbar tk-pa-skill-toolbar");
     toolbar.append(
       field(uiText("扩写 Skill", "Expansion Skill"), this.select("profile", [], uiText("扩写 Skill", "Expansion Skill"))),
 
@@ -418,27 +434,39 @@ export class PromptAgentUI {
     this.dom.executionHint = element("div", "tk-pa-note");
     this.dom.execution.addEventListener("change", () => this.updateExecutionHint());
     execution.append(this.dom.executionHint);
-    const advanced = detail(uiText("高级设置", "Advanced settings"));
-    advanced.append(field(uiText("本次附加指令", "Additional instructions"), this.textarea("custom_instructions", uiText("补充画面、风格或写法要求", "Additional composition, style or writing requirements"), 2)));
+    const editing = detail(uiText("附加指令与局部编辑", "Additional instructions and scoped editing"));
+    editing.className = "tk-pa-details tk-pa-editing-controls";
+    editing.open = this.node.properties?.tkPromptAgentEditingOpen === true;
+    editing.addEventListener("toggle", () => {
+      this.node.properties = { ...this.node.properties, tkPromptAgentEditingOpen: editing.open };
+    });
+    editing.append(field(uiText("本次附加指令", "Additional instructions"), this.textarea("custom_instructions", uiText("补充画面、风格或写法要求", "Additional composition, style or writing requirements"), 2)));
     this.dom.locks = element("div", "tk-pa-chips");
     this.dom.scope = element("div", "tk-pa-chips");
-    advanced.append(field(uiText("锁定部分", "Locked sections"), this.dom.locks), field(uiText("仅编辑这些部分 · 留空按指令修改，不设默认锁定", "Edit only these sections; leave blank to follow the instruction without default locks"), this.dom.scope), this.buildReferences(), this.buildInterrogationConfig());
+    editing.append(field(uiText("锁定部分", "Locked sections"), this.dom.locks), field(uiText("仅编辑这些部分 · 留空按指令修改，不设默认锁定", "Edit only these sections; leave blank to follow the instruction without default locks"), this.dom.scope));
+    const referenceSettings = this.buildReferences();
+    const onlineCaptionSettings = this.buildInterrogationConfig();
     this.buildConfig();
-    creative.append(creationOptions, this.dom.presetHint, this.buildGenerationStrategies(), this.buildNativeSettings(), field(uiText("当前 Prompt", "Current prompt"), prompt),
-      element("div", "tk-pa-note", uiText("当前 Prompt 留空时按本次指令创作新稿；明确锁定仍保留。", "Leave the current prompt blank to create a new draft. Explicit locks still apply.")),
-      this.dom.connectionHint, field(uiText("你的指令", "Your instruction"), instruction), this.dom.workflowHint, actions, this.buildNativeProgress(), response);
+    const currentPrompt = detail(uiText("当前 Prompt · 可选", "Current prompt · Optional"));
+    currentPrompt.open = this.node.properties?.tkPromptAgentCurrentOpen === true;
+    currentPrompt.addEventListener("toggle", () => {
+      this.node.properties = { ...this.node.properties, tkPromptAgentCurrentOpen: currentPrompt.open };
+    });
+    currentPrompt.append(prompt);
+    creative.append(creationOptions, this.dom.presetHint, this.buildGenerationStrategies(), this.buildNativeSettings(), currentPrompt,
+      this.dom.connectionHint, field(uiText("你的指令", "Your instruction"), instruction), this.dom.workflowHint, actions, response);
     this.dom.mode.addEventListener("change", () => this.renderWorkflow());
     const presetEditor = this.buildPresetEditor();
     const imagePane = this.buildInterrogation();
     this.dom.settingsContent = element("div", "tk-pa-settings-content");
-    this.dom.settingsContent.append(toolbar, this.dom.profileHint,
-      this.dom.modelSettings, this.buildAuxiliarySkills(), this.dom.imageSettings, execution, advanced);
+    this.dom.settingsContent.append(this.dom.modelSettings, this.buildAuxiliarySkills(),
+      this.dom.imageSettings, onlineCaptionSettings, execution, referenceSettings);
     const tools = element("div", "tk-pa-actions");
     this.dom.settingsButton = this.button(uiText("配置", "Settings"), () => this.openSettings());
     this.dom.settingsSummary = element("span", "tk-pa-note", uiText("模型、Skill、反推与过滤", "Model, Skills, captioning and filters"));
     tools.append(this.dom.settingsButton, this.dom.settingsSummary);
     this.dom.modelUsage = element("div", "tk-pa-note");
-    root.append(tabs, tools, this.dom.modelUsage, creative, imagePane, this.dom.status, this.dom.rawInterrogationPanel, final);
+    root.append(tabs, toolbar, tools, this.dom.modelUsage, creative, imagePane, editing, this.dom.status, this.buildNativeProgress(), this.dom.rawInterrogationPanel, final);
     this.restoreEditors();
     this.setTab(this.activeTab);
     this.refreshConnections();
@@ -461,6 +489,7 @@ export class PromptAgentUI {
     }
     this.renderAuxiliarySkills();
     this.dom.settingsDialog.showModal();
+    if (!this.dom.catalogMaintenance.loaded) void this.dom.catalogMaintenance.run("/catalog");
   }
 
   openConnectionManager() {
@@ -502,7 +531,7 @@ export class PromptAgentUI {
   }
 
   buildTagFilters() {
-    const wrap = detail(uiText("标签过滤与角色检索", "Tag filters and character lookup"));
+    const wrap = settingsGroup(uiText("标签过滤与角色检索", "Tag filters and character lookup"));
     this.dom.filters = {};
     for (const [key, title, fallback] of [["watermarks", uiText("过滤水印与署名", "Remove watermarks and signatures"), true], ["text", uiText("过滤画面文字（关闭则保留文字）", "Remove image text (disable to preserve it)"), false], ["quality", uiText("过滤质量元词", "Remove quality tags"), false], ["artist", uiText("过滤画师标签", "Remove artist tags"), false]]) {
       const input = element("input"); input.type = "checkbox";
@@ -518,7 +547,8 @@ export class PromptAgentUI {
   }
 
   buildAuxiliarySkills() {
-    const wrap = detail(uiText("辅助 Skill · 可多选", "Additional Skills · Multiple selection"));
+    const wrap = settingsGroup(uiText("辅助 Skill · 可多选", "Additional Skills · Multiple selection"));
+    this.dom.auxiliarySkillGroup = wrap;
     wrap.append(element("div", "tk-pa-note", uiText("上方主 Skill 决定输出格式；最多叠加 4 个辅助 Skill。辅助规则不能改变主格式。", "The primary Skill determines the output format. Add up to four supporting Skills without changing that format.")));
     this.dom.auxiliarySkills = element("div", "tk-pa-dialog-list");
     wrap.append(this.dom.auxiliarySkills);
@@ -542,14 +572,32 @@ export class PromptAgentUI {
       row.append(input, element("span", "tk-pa-skill-name", item.label || item.id));
       this.dom.auxiliarySkills.append(row);
     }
+    this.dom.auxiliarySkillGroup.hidden = this.dom.auxiliarySkills.children.length === 0;
   }
 
   async loadVisionModels() {
     const source = this.dom.expansion.vision_provider.value;
     const payload = await this.operation(() => this.fetch("/vision-models", { source }), uiText("模型列表已读取；未知能力的模型需要自行确认是否支持图片。", "Model list loaded. Check image support for models with unknown capabilities."));
     if (!payload || source !== this.dom.expansion.vision_provider.value) return;
-    this.dom.visionModels.replaceChildren(option("", uiText("选择模型（留空跟随默认）", "Choose a model (blank uses default)")), ...payload.models.map(item => option(item.id, item.id + (item.vision === true ? uiText(" · 支持图片", " · Image input") : item.vision === false ? uiText(" · 仅文字", " · Text only") : uiText(" · 图片能力未知", " · Image support unknown")))));
-    // Text-only models remain selectable for creation; catalog labels disclose image capability.
+    this.renderVisionModels(payload.models || [], source);
+    if (payload.warning) this.status(payload.warning, true);
+  }
+
+  renderVisionModels(models, source = this.dom.expansion.vision_provider.value) {
+    this.modelCatalogs ||= new Map();
+    const entries = [...new Map(models.filter(item => item?.id).map(item => [item.id, item])).values()];
+    this.modelCatalogs.set(source, entries);
+    const catalogs = { ...this.node.properties?.tkPromptAgentModelCatalogs, [source]: entries.map(({ id, name, vision, dsh_configured }) => ({ id, name, vision, dsh_configured })) };
+    this.node.properties = { ...this.node.properties, tkPromptAgentModelCatalogs: catalogs };
+    const canonical = id => id === "current" ? (this.meta.provider_source || this.meta.active_provider || "manual") : id;
+    if (canonical(source) !== canonical(this.dom.expansion.vision_provider.value)) return;
+    const selected = this.interrogationOptions().vision_model || "";
+    const choices = entries.map(item => option(item.id, item.id + (item.dsh_configured === false ? uiText(" · 服务已发现，DSH 未登记", " · Discovered by service, not configured in DSH") : "") + (item.vision === true
+      ? uiText(" · 支持图片", " · Image input")
+      : item.vision === false ? uiText(" · 仅文字", " · Text only") : "")));
+    if (selected && !entries.some(item => item.id === selected)) choices.unshift(option(selected, selected));
+    this.dom.visionModels.replaceChildren(option("", uiText("跟随连接默认模型", "Use connection default model")), ...choices);
+    this.dom.visionModels.value = selected;
     this.updateModelHint();
   }
 
@@ -649,14 +697,104 @@ export class PromptAgentUI {
     const auto = this.select("interrogation_action", [["none", uiText("继续执行文字指令", "Continue with text instruction")], ["replace", uiText("反推并替换 Prompt", "Caption and replace prompt")], ["append", uiText("反推并加入当前内容", "Caption and append")]], uiText("节点运行方式", "Node run behavior"));
     auto.addEventListener("change", () => { this.node.properties.tkPromptAgentImageConfigured = true; this.updateExecutionHint(); });
     const upload = detail(uiText("手动上传参考图片", "Upload a reference image manually"));
+    this.dom.imageUpload = upload;
     upload.append(drop, this.dom.imageConnectionHint);
-    const debug = detail(uiText("手动调试与原始结果", "Manual testing and original result"));
-    debug.append(run, this.dom.filterReport, field(uiText("候选 Prompt · 确认后更新 Final Prompt", "Candidate prompt · Confirm to update Final Prompt"), this.dom.formattedInterrogation), this.dom.interrogationMessage, accept);
-    this.dom.imageSettings.append(upload, field(uiText("反推来源", "Caption source"), source), this.dom.sourceHint,
+    const candidate = this.dom.interrogationCandidate = element("section", "tk-pa-output");
+    candidate.append(this.dom.filterReport, field(uiText("候选 Prompt · 确认后更新 Final Prompt", "Candidate prompt · Confirm to update Final Prompt"), this.dom.formattedInterrogation), this.dom.interrogationMessage, accept);
+    this.dom.imageSettings.append(this.dom.sourceHint,
       this.dom.interrogationConfig.wd14_model_field, this.dom.interrogationConfig.threshold_fieldset,
-      field(uiText("节点运行方式", "Node run behavior"), auto), this.buildTagFilters(), debug);
-    pane.append(expansion);
+      field(uiText("节点运行方式", "Node run behavior"), auto), this.buildTagFilters());
+    pane.append(this.buildReferenceFocus(), field(uiText("反推来源", "Caption source"), source),
+      this.dom.autoExpandField, run, candidate, upload, expansion);
     return pane;
+  }
+
+  buildReferenceFocus() {
+    const block = element("div", "tk-pa-field");
+    this.dom.referenceFocusBlock = block;
+    const focus = this.dom.referenceFocus = element("select", "tk-pa-input");
+    for (const [id, label, hint] of REFERENCE_FOCUSES()) {
+      const entry = option(id, label);
+      entry.title = hint;
+      focus.append(entry);
+    }
+    const target = this.dom.replacementTarget = element("textarea", "tk-pa-input tk-pa-textarea");
+    target.rows = 2;
+    target.placeholder = uiText("达妮娅，或：窗边的人换成达妮娅；坐着的人换成迷迭香", "Denia, or: person by the window → Denia; seated person → Rosmontis");
+    this.dom.characterMatches = element("div", "tk-pa-actions");
+    const search = this.button(uiText("查找角色", "Find character"), () => this.findReplacementCharacter());
+    const targetField = this.dom.replacementField = element("div", "tk-pa-field");
+    targetField.append(field(uiText("换成谁", "Replacement characters"), target),
+      element("div", "tk-pa-note", uiText("可填角色名或 OC 外观描述。换多人时按位置或动作逐行写，例如：窗边的人 → 达妮娅。看图扩写直接使用这些目标和原图。", "Enter a character name or an OC appearance description. For multiple replacements, map each person by position or action on a separate line. Image expansion uses these targets and the reference image directly.")),
+      search, this.dom.characterMatches);
+    focus.addEventListener("change", () => {
+      this.writeExpansionOption("reference_focus", focus.value);
+      this.resetReferenceCandidate();
+      this.renderReferenceFocus();
+    });
+    target.addEventListener("input", () => {
+      this.writeExpansionOption("replacement_target", target.value);
+      this.dom.characterMatches.replaceChildren();
+      this.resetReferenceCandidate();
+    });
+    block.append(field(uiText("参考用途", "Reference focus"), focus), targetField);
+    return block;
+  }
+
+  renderReferenceFocus() {
+    const focus = this.dom.referenceFocus;
+    if (!focus) return;
+    const options = this.interrogationOptions();
+    const row = REFERENCE_FOCUSES().find(([id]) => id === options.reference_focus) || REFERENCE_FOCUSES()[0];
+    const enabled = options.auto_expand ?? (row[0] !== "full");
+    this.dom.referenceFocusBlock.hidden = !enabled && this.value("interrogation_source") !== "workbuddy-vision";
+    focus.value = row[0];
+    focus.title = row[2];
+    this.dom.replacementField.hidden = row[0] !== "replacement";
+    this.dom.replacementTarget.value = options.replacement_target || "";
+  }
+
+  resetReferenceCandidate() {
+    this.interrogationResult = null;
+    this.renderInterrogationResult();
+  }
+
+  async findReplacementCharacter() {
+    const target = this.dom.replacementTarget;
+    const result = this.dom.characterMatches;
+    const value = target.value.trim();
+    if (!value) { target.focus(); return; }
+    const split = text => text.split(/([;；\n])/);
+    const roleName = part => part.split(/替换(?:为|成)|换成|换为|改成|→|->|\bwith\b/i).at(-1).trim();
+    const names = [...new Set(split(value).filter((_, index) => index % 2 === 0).map(roleName).filter(Boolean))];
+    const matches = await this.operation(async () => {
+      const found = [];
+      for (let index = 0; index < names.length; index += 4) {
+        const batch = await this.fetch("/character-candidates", { character_query: names.slice(index, index + 4).join("；") });
+        found.push(...(batch.characters || []));
+      }
+      return found;
+    },
+      uiText("已查角色库。也可以直接使用输入的名称。", "Character catalog checked. You can also use the typed name."));
+    if (!matches || target.value.trim() !== value) return;
+    result.replaceChildren();
+    for (const match of matches) {
+      for (const candidate of (match.candidates || []).slice(0, 6)) {
+        const label = [candidate.zh, candidate.name, candidate.series].filter(Boolean).join(" · ");
+        const canonical = candidate.slug || candidate.trigger || candidate.name;
+        if (!canonical || !label) continue;
+        result.append(this.button(label, () => {
+          target.value = split(target.value).map((part, index) => {
+            if (index % 2 || roleName(part) !== match.query) return part;
+            const start = part.lastIndexOf(match.query);
+            return part.slice(0, start) + canonical + part.slice(start + match.query.length);
+          }).join("");
+          this.writeExpansionOption("replacement_target", target.value);
+          this.resetReferenceCandidate();
+        }));
+      }
+    }
+    if (!result.childElementCount) result.append(element("span", "tk-pa-note", uiText("没有候选，生成时将沿用输入的角色名与位置要求。", "No candidates. Generation will use your names and placement instructions.")));
   }
 
   buildImageExpansion() {
@@ -664,20 +802,22 @@ export class PromptAgentUI {
     this.dom.imageSettings.append(element("div", "tk-pa-note", uiText("看图扩写读取原图与过滤后的标签。图片发送给所选模型；配置即时保存到工作流。", "Image expansion uses the original image and filtered tags. The image is sent to the selected model; settings are saved to the workflow immediately.")));
     this.dom.expansion = {};
     this.dom.modelSettings = element("section", "tk-pa-field");
-    this.dom.modelSettings.append(element("div", "tk-pa-label", uiText("本节点模型", "Node model")), element("div", "tk-pa-note", uiText("创作、角色指令解析和看图扩写共用此连接与模型。更改即时保存，下次请求生效；不会修改其他节点。", "Creation, character instruction parsing and image expansion share this connection and model. Changes apply to the next request and affect only this node.")));
+    this.dom.modelSettings.append(element("div", "tk-pa-label", uiText("本节点模型", "Node model")), element("div", "tk-pa-note", uiText("创作、角色指令解析和看图扩写共用此连接与模型。每个连接记住上次选择的模型，随工作流保存；更改只影响本节点的下次请求。", "Creation, character instruction parsing and image expansion share this connection and model. Each connection remembers its selected model in this workflow. Changes affect only this node’s next request.")));
     for (const [name, label, choices] of [
-      ["expansion_mode", uiText("扩写方式", "Expansion mode"), [["faithful", uiText("忠实描述 · 还原原图", "Faithful description · Reproduce the image")], ["creative", uiText("创作扩写 · 按指令调整", "Creative expansion · Follow instructions")]]],
       ["vision_provider", uiText("连接来源", "Connection source"), [["current", uiText("已保存的默认连接", "Saved default connection")], ["manual", uiText("本机独立连接", "Local connection")], ["workbuddy", "WorkBuddy"], ["dsh-active", uiText("DSH 当前连接", "Current DSH connection")], ["dsh-workbuddy", uiText("DSH 实时 · WorkBuddy", "Live DSH · WorkBuddy")], ["dsh-opencode", uiText("DSH 实时 · OpenCode", "Live DSH · OpenCode")]]],
     ]) {
       const control = element("select", "tk-pa-input");
+      control.setAttribute("aria-label", label);
       control.append(...choices.map(([id, title]) => option(id, title)));
       this.dom.expansion[name] = control;
       control.addEventListener("change", () => {
         this.writeExpansionOption(name, control.value);
         if (name === "vision_provider") {
-          this.writeExpansionOption("vision_model", "");
-          if (this.dom.expansion.vision_model) this.dom.expansion.vision_model.value = "";
-          this.dom.visionModels?.replaceChildren(option("", uiText("读取该连接的模型列表", "Load models from this connection")));
+          const remembered = this.node.properties?.tkPromptAgentConnectionModels?.[control.value];
+          const model = typeof remembered === "string" ? remembered : "";
+          this.writeExpansionOption("vision_model", model);
+          if (this.dom.expansion.vision_model) this.dom.expansion.vision_model.value = model;
+          this.renderVisionModels(this.modelCatalogs?.get(control.value) || this.node.properties?.tkPromptAgentModelCatalogs?.[control.value] || [], control.value);
         }
       });
       (name === "vision_provider" ? this.dom.modelSettings : this.dom.imageSettings).append(field(label, control));
@@ -687,19 +827,41 @@ export class PromptAgentUI {
     this.dom.expansion.vision_model = model;
     for (const event of ["input", "change"]) model.addEventListener(event, () => this.writeExpansionOption("vision_model", model.value.trim()));
     const models = element("select", "tk-pa-input");
+    models.setAttribute("aria-label", uiText("选择模型", "Choose model"));
     models.append(option("", uiText("读取模型列表后选择", "Load models to choose one")));
     this.dom.visionModels = models;
     models.addEventListener("change", () => { model.value = models.value; this.writeExpansionOption("vision_model", model.value); });
+    const transport = this.dom.expansion.dsh_transport = element("select", "tk-pa-input");
+    transport.append(option("agent", uiText("DSH Agent · 临时会话", "DSH Agent · Temporary session")),
+      option("direct", uiText("API 直连 · 看图同 Canvas", "Direct API · Same image route as Canvas")));
+    transport.title = uiText("仅用于所选 DSH 连接。临时 Agent 会加载 DSH 工具和规则，会话不进入历史。", "Applies to the selected DSH connection. The temporary Agent loads DSH tools and rules without keeping a chat.");
+    transport.addEventListener("change", () => this.writeExpansionOption("dsh_transport", transport.value));
+    this.dom.dshTransportField = field(uiText("DSH 请求方式", "DSH transport"), transport);
+    this.dom.modelSettings.append(this.dom.dshTransportField);
     this.dom.loadVisionModels = this.button(uiText("读取该连接的模型", "Load models"), () => this.loadVisionModels());
     this.dom.modelHint = element("div", "tk-pa-note");
     this.dom.manageConnection = this.button(uiText("管理连接与请求参数", "Manage connections and request parameters"), () => this.openConnectionManager());
-    this.dom.modelSettings.append(field(uiText("模型 ID · 留空使用连接默认模型", "Model ID · Blank uses the connection default"), model), models, this.dom.loadVisionModels, this.dom.modelHint, this.dom.manageConnection);
+    const manualModel = settingsGroup(uiText("手动填写模型 ID · 可选", "Enter a model ID manually · Optional"));
+    manualModel.append(field(uiText("模型 ID · 留空使用连接默认模型", "Model ID · Blank uses the connection default"), model));
+    this.dom.modelSettings.append(field(uiText("模型", "Model"), models), this.dom.loadVisionModels,
+      this.dom.modelHint, manualModel, this.dom.manageConnection);
     const instruction = element("textarea", "tk-pa-input tk-pa-textarea");
     instruction.rows = 3;
     instruction.placeholder = uiText("可留空。例如：保留角色与动作，加强电影感。", "Optional. Example: keep the character and action; add cinematic lighting.");
     this.dom.expansion.expansion_instruction = instruction;
-    instruction.addEventListener("input", () => this.writeExpansionOption("expansion_instruction", instruction.value));
-    wrap.append(field(uiText("扩写要求 · 可选", "Expansion instruction · Optional"), instruction));
+    instruction.addEventListener("input", () => {
+      this.writeExpansionOption("expansion_instruction", instruction.value);
+      this.renderExpansionInstructionPresetState();
+    });
+    const format = element("select", "tk-pa-input");
+    for (const [value, zh, en] of [["auto", "自动 · 按要求选择", "Auto · Follow instructions"], ["natural", "自然语言", "Natural language"], ["layout", "Layout 区域布局", "Layout"], ["tags", "标签", "Tags"], ["hybrid", "标签 + 自然语言", "Tags + natural language"], ["free", "自由格式", "Free format"]]) format.append(option(value, uiText(zh, en)));
+    this.dom.expansion.output_format = format;
+    format.addEventListener("change", () => this.writeExpansionOption("output_format", format.value));
+    wrap.append(field(uiText("输出格式 · 仅指导，不拦截结果", "Output format · Guidance, never blocks results"), format));
+    format.title = uiText("标签在前，空一行后接画面描述。选 Layout，或选自动并搭配 MOSS Skill 时，有效的布局草稿会自动编译。", "Tags + natural language puts tags first, then a blank line and a scene description. Select Layout, or Auto with the MOSS Skill, to compile valid Layout drafts.");
+    this.dom.expansionInstructionInfo = element("div", "tk-pa-note");
+    wrap.append(this.buildExpansionInstructionPresets());
+    wrap.append(field(uiText("扩写要求 · 可选", "Expansion instruction · Optional"), instruction), this.dom.expansionInstructionInfo);
     const outputLimit = element("input", "tk-pa-input");
     outputLimit.type = "number";
     outputLimit.min = "0";
@@ -730,23 +892,194 @@ export class PromptAgentUI {
     auto.type = "checkbox";
     this.dom.expansion.auto_expand = auto;
     auto.addEventListener("change", () => this.writeExpansionOption("auto_expand", auto.checked));
-    wrap.append(field(uiText("反推后自动看图扩写（含 IMAGE 连线运行）", "Expand automatically after captioning (including IMAGE input runs)"), auto));
+    auto.setAttribute("aria-label", uiText("LLM 优化", "LLM refinement"));
+    this.dom.autoExpandField = field(uiText("LLM 优化 · 关闭后直接输出反推标签", "LLM refinement · Off outputs caption tags directly"), auto);
+    this.dom.autoExpandField.title = uiText("本地 WD14 关闭此项后只运行本地打标，无需配置 LLM。打开后再按用途与要求优化。", "Turn off with local WD14 to run only local tagging, without an LLM connection. Turn on to refine by reference focus and instructions.");
+    this.dom.expansionControls = wrap;
     const actions = element("div", "tk-pa-actions");
     this.dom.expandInterrogation = this.button(uiText("看图扩写", "Expand from image"), () => this.expandInterrogation(), "tk-pa-primary");
     actions.append(this.dom.expandInterrogation);
-    this.dom.imageSettings.append(actions);
+    wrap.append(actions);
     return wrap;
   }
 
+  buildExpansionInstructionPresets() {
+    const row = element("div", "tk-pa-actions tk-pa-expansion-presets");
+    const select = element("select", "tk-pa-input");
+    select.setAttribute("aria-label", uiText("扩写要求预设", "Expansion instruction preset"));
+    this.dom.expansionPresetSelect = select;
+    select.addEventListener("change", () => {
+      const id = select.value;
+      const preset = (this.meta.expansion_presets || []).find(item => item.id === id);
+      this.node.properties = { ...this.node.properties, tkExpansionInstructionPreset: id };
+      this.node.graph?.setDirtyCanvas?.(true, true);
+      if (preset) {
+        this.dom.expansion.expansion_instruction.value = preset.instructions;
+        this.writeExpansionOption("expansion_instruction", preset.instructions);
+      }
+      this.renderExpansionInstructionPresetState();
+    });
+    this.dom.expansionPresetNew = this.button(uiText("另存预设", "Save preset"), () => this.openExpansionInstructionPresets(true));
+    this.dom.expansionPresetUpdate = this.button(uiText("更新", "Update"), () => this.saveExpansionInstructionPreset(true));
+    this.dom.expansionPresetManage = this.button(uiText("管理", "Manage"), () => this.openExpansionInstructionPresets(false));
+    row.append(select, this.dom.expansionPresetNew, this.dom.expansionPresetUpdate, this.dom.expansionPresetManage);
+    this.dom.expansionPresetState = element("div", "tk-pa-note");
+    const wrap = element("div", "tk-pa-expansion-preset-controls");
+    wrap.append(row, this.dom.expansionPresetState);
+    this.renderExpansionInstructionPresets();
+    return wrap;
+  }
+
+  renderExpansionInstructionPresets() {
+    const select = this.dom.expansionPresetSelect;
+    if (!select) return;
+    const id = this.node.properties?.tkExpansionInstructionPreset || "";
+    const presets = this.meta.expansion_presets || [];
+    select.replaceChildren(option("", uiText("自定义扩写要求", "Custom expansion instruction")), ...presets.map(item => option(item.id, item.name)));
+    if (id && !presets.some(item => item.id === id)) select.append(option(id, uiText("预设已不可用 · 内容保留", "Preset unavailable · Text preserved")));
+    select.value = id;
+    this.renderExpansionInstructionPresetState();
+  }
+
+  renderExpansionInstructionPresetState() {
+    if (!this.dom.expansionPresetSelect) return;
+    const preset = (this.meta.expansion_presets || []).find(item => item.id === this.node.properties?.tkExpansionInstructionPreset);
+    const instructions = this.dom.expansion.expansion_instruction.value;
+    const length = Array.from(instructions).length;
+    this.dom.expansionInstructionInfo.textContent = uiText(
+      length ? `当前 ${length} 字符。此处文字随看图扩写发送，可以清空，所选 Skill 继续生效。` : "未填写扩写要求。看图扩写按当前用途和所选 Skill 执行。",
+      length ? `${length} characters. This text is sent with image expansion. Clearing it keeps the selected Skill active.` : "No extra instruction. Image expansion follows the current reference focus and selected Skill.");
+    const pending = Boolean(this.expansionPresetsBusy);
+    this.dom.expansionPresetSelect.disabled = pending;
+    this.dom.expansionPresetNew.disabled = pending;
+    this.dom.expansionPresetManage.disabled = pending;
+    this.dom.expansionPresetUpdate.disabled = pending || !preset || !instructions.trim();
+    if (this.dom.expansionPresetDialogSave) this.dom.expansionPresetDialogSave.disabled = pending;
+    if (this.dom.expansionPresetDialogUpdate) this.dom.expansionPresetDialogUpdate.disabled = pending || !preset;
+    if (this.dom.expansionPresetDialogDelete) this.dom.expansionPresetDialogDelete.disabled = pending || !preset;
+    this.dom.expansionPresetState.textContent = preset
+      ? (instructions === preset.instructions ? uiText("已应用预设 · 修改后可更新或另存", "Preset applied · Update or save a copy after editing") : uiText("内容已修改 · 尚未更新预设", "Edited · Preset has not been updated"))
+      : uiText("预设在本机各节点间共用；选择后应用到当前扩写要求。", "Presets are shared on this host. Selecting one applies it to this node.");
+  }
+
+  openExpansionInstructionPresets(create) {
+    if (!this.dom.expansionPresetDialog) {
+      const dialog = element("dialog", "tk-pa-dialog tk-pa-settings-dialog");
+      const head = element("div", "tk-pa-dialog-head");
+      head.append(element("strong", "", uiText("扩写要求预设", "Expansion instruction presets")), this.button(uiText("完成", "Done"), () => dialog.close()));
+      const content = element("div", "tk-pa-panel tk-pa-settings-content");
+      const name = element("input", "tk-pa-input"); name.type = "text";
+      const text = element("textarea", "tk-pa-input tk-pa-textarea"); text.rows = 10;
+      this.dom.expansionPresetName = name;
+      this.dom.expansionPresetText = text;
+      const actions = element("div", "tk-pa-actions");
+      this.dom.expansionPresetDialogSave = this.button(uiText("另存为新预设", "Save as new preset"), () => this.saveExpansionInstructionPreset(false, true));
+      this.dom.expansionPresetDialogUpdate = this.button(uiText("保存修改", "Save changes"), () => this.saveExpansionInstructionPreset(true, true));
+      this.dom.expansionPresetDialogDelete = this.button(uiText("删除预设", "Delete preset"), () => this.deleteExpansionInstructionPreset());
+      actions.append(this.dom.expansionPresetDialogSave, this.dom.expansionPresetDialogUpdate, this.dom.expansionPresetDialogDelete);
+      this.dom.expansionPresetDialogStatus = element("div", "tk-pa-note");
+      this.dom.expansionPresetDialogStatus.setAttribute("role", "status");
+      content.append(field(uiText("预设名称", "Preset name"), name), field(uiText("扩写要求", "Expansion instruction"), text), actions, this.dom.expansionPresetDialogStatus,
+        element("div", "tk-pa-note", uiText("仅保存扩写要求。修改或删除预设不会改写其他节点已经保存的文本。", "Saves instructions only. Editing or deleting a preset does not rewrite text saved in other nodes.")));
+      dialog.append(head, content);
+      for (const type of ["pointerdown", "pointerup", "click", "dblclick", "wheel", "keydown"]) dialog.addEventListener(type, event => event.stopPropagation());
+      dialog.addEventListener("close", () => this.dom.expansionPresetManage?.focus());
+      document.body.appendChild(dialog);
+      this.dom.expansionPresetDialog = dialog;
+    }
+    const preset = (this.meta.expansion_presets || []).find(item => item.id === this.node.properties?.tkExpansionInstructionPreset);
+    this.dom.expansionPresetName.value = create ? "" : preset?.name || "";
+    this.dom.expansionPresetText.value = this.dom.expansion.expansion_instruction.value;
+    this.dom.expansionPresetDialogStatus.textContent = "";
+    this.renderExpansionInstructionPresetState();
+    if (!this.dom.expansionPresetDialog.open) this.dom.expansionPresetDialog.showModal();
+    this.dom.expansionPresetName.focus();
+  }
+
+  async mutateExpansionInstructionPresets(task, message) {
+    if (this.expansionPresetsBusy || this.disposed) return;
+    this.expansionPresetsBusy = true;
+    this.renderExpansionInstructionPresetState();
+    try {
+      await task();
+      if (this.disposed) return;
+      const payload = await this.fetch("/expansion-presets");
+      if (this.disposed) return;
+      for (const ui of new Set([this, ...SESSION_OWNERS.values()])) {
+        if (ui.disposed) continue;
+        ui.meta.expansion_presets = payload.presets;
+        ui.renderExpansionInstructionPresets();
+      }
+      if (this.dom.expansionPresetDialogStatus) this.dom.expansionPresetDialogStatus.textContent = message;
+      this.status(message);
+    } catch (error) {
+      if (!this.disposed) {
+        const message = uiText(`预设操作失败：${error.message}`, `Preset operation failed: ${error.message}`);
+        if (this.dom.expansionPresetDialogStatus) this.dom.expansionPresetDialogStatus.textContent = message;
+        this.status(message, true);
+      }
+    } finally {
+      this.expansionPresetsBusy = false;
+      if (!this.disposed) this.renderExpansionInstructionPresetState();
+    }
+  }
+
+  async saveExpansionInstructionPreset(update, dialog = false) {
+    const preset = (this.meta.expansion_presets || []).find(item => item.id === this.node.properties?.tkExpansionInstructionPreset);
+    if (update && !preset) return;
+    const name = dialog ? this.dom.expansionPresetName.value.trim() : preset?.name;
+    const instructions = dialog ? this.dom.expansionPresetText.value : this.dom.expansion.expansion_instruction.value;
+    if (!name || !instructions.trim()) {
+      const message = uiText("请填写预设名称和扩写要求。", "Enter a preset name and expansion instruction.");
+      if (this.dom.expansionPresetDialogStatus) this.dom.expansionPresetDialogStatus.textContent = message;
+      this.status(message, true); return;
+    }
+    const before = this.dom.expansion.expansion_instruction.value;
+    await this.mutateExpansionInstructionPresets(async () => {
+      const saved = await this.fetch("/expansion-presets", { ...(update ? { id: preset.id } : {}), name, instructions });
+      if (this.disposed) return;
+      this.node.properties = { ...this.node.properties, tkExpansionInstructionPreset: saved.id };
+      if (this.dom.expansion.expansion_instruction.value === before) {
+        this.dom.expansion.expansion_instruction.value = instructions;
+        this.writeExpansionOption("expansion_instruction", instructions);
+      }
+    }, uiText("扩写要求预设已保存。", "Expansion instruction preset saved."));
+  }
+
+  async deleteExpansionInstructionPreset() {
+    const id = this.node.properties?.tkExpansionInstructionPreset;
+    if (!(this.meta.expansion_presets || []).some(item => item.id === id)) return;
+    await this.mutateExpansionInstructionPresets(async () => {
+      await this.fetch(`/expansion-presets/${encodeURIComponent(id)}`, undefined, "DELETE");
+      if (this.disposed) return;
+      this.node.properties = { ...this.node.properties, tkExpansionInstructionPreset: "" };
+      this.node.graph?.setDirtyCanvas?.(true, true);
+    }, uiText("预设已删除，当前扩写要求已保留。", "Preset deleted. Current instructions are preserved."));
+  }
+
   writeExpansionOption(name, value) {
-    const previous = this.interrogationOptions()[name];
-    this.write("interrogation_options", JSON.stringify({ ...this.interrogationOptions(), [name]: value }));
+    const previousOptions = this.interrogationOptions();
+    const previous = previousOptions[name];
+    if (name === "vision_provider") {
+      this.node.properties = { ...this.node.properties, tkPromptAgentConnectionModels: {
+        ...this.node.properties?.tkPromptAgentConnectionModels,
+        [previousOptions.vision_provider || "current"]: previousOptions.vision_model || "",
+      } };
+    }
+    this.write("interrogation_options", JSON.stringify({ ...previousOptions, [name]: value }));
+    if (name === "vision_model") {
+      this.node.properties = { ...this.node.properties, tkPromptAgentConnectionModels: {
+        ...this.node.properties?.tkPromptAgentConnectionModels,
+        [this.interrogationOptions().vision_provider || "current"]: value,
+      } };
+    }
     this.invalidate();
     // Changing expansion settings reuses the observation; it never reruns the tagger.
-    if (name === "vision_model" || name === "vision_provider") {
+    if (name === "vision_model" || name === "vision_provider" || name === "dsh_transport") {
       this.renderInterrogationResult();
       this.updateModelHint();
-      if (normalizeGenerationStrategy(this.value("generation_strategy")) === "native") this.renderNativeMeta();
+      if (this.usesLegacyNative()) void this.refreshNativeMeta();
+      if (name === "dsh_transport") this.renderWorkflow();
       if (previous !== value) {
         this.markFinalPromptState(uiText("模型设置已切换；下方是上次保存的结果，尚未生成新结果。请重新运行节点。", "Model changed. The result below is from the previous run; run the node again for a new result."));
         this.status(this.graphExecutionActive ? uiText("模型设置已改变；正在执行的请求仍使用原设置，下次执行生效。", "Model settings changed. The running request keeps its original settings; changes apply to the next run.") : uiText("模型设置已切换，重新运行节点后生成新结果。", "Model changed. Run the node again for a new result."));
@@ -756,7 +1089,8 @@ export class PromptAgentUI {
   }
 
   buildInterrogationConfig() {
-    const wrap = detail(uiText("反推设置", "Captioning settings"));
+    const wrap = settingsGroup(uiText("在线反推设置", "Online captioning settings"));
+    this.dom.onlineCaptionSettings = wrap;
     this.dom.interrogationConfig = {};
     const thresholds = element("div", "tk-pa-thresholds");
     for (const [name, label, fallback] of [["threshold", uiText("标签阈值", "Tag threshold"), 0.35], ["character_threshold", uiText("角色阈值", "Character threshold"), 0.85]]) {
@@ -776,7 +1110,9 @@ export class PromptAgentUI {
     this.dom.interrogationConfig.wd14_model_field.hidden = true;
     model.addEventListener("change", () => this.writeInterrogationOptions());
     const caption = element("select", "tk-pa-input");
-    caption.append(option("short", uiText("简短描述", "Short caption")), option("min_structured_json", uiText("结构化描述", "Structured caption")));
+    caption.append(option("short", uiText("简短文字 · 一段画面描述", "Short text · One image description")), option("min_structured_json", uiText("结构化 JSON · 按项目描述画面", "Structured JSON · Image details by field")));
+    caption.setAttribute("aria-label", uiText("ToriiGate 原始返回格式", "ToriiGate original response format"));
+    caption.title = uiText("只决定 ToriiGate 返回原始文字的形式，不修改 WD14 标签或最终提示词格式。需要停用 ToriiGate 时切换上方反推来源。", "Only controls ToriiGate's raw response, not WD14 tags or the final prompt format. Switch caption source to stop using ToriiGate.");
     this.dom.interrogationConfig.caption_type = caption;
     caption.addEventListener("change", () => this.writeInterrogationOptions());
     const token = element("input", "tk-pa-input");
@@ -792,7 +1128,8 @@ export class PromptAgentUI {
     timeout.type = "number"; timeout.min = "1"; timeout.max = "600"; timeout.step = "1";
     this.dom.interrogationConfig.timeout = timeout;
     this.dom.saveInterrogationConfig = this.button(uiText("保存在线反推设置", "Save online caption settings"), () => this.saveInterrogationConfig());
-    wrap.append(field(uiText("描述形式", "Caption format"), caption), field(uiText("在线反推等待上限（秒）", "Online caption timeout (seconds)"), timeout), element("div", "tk-pa-note", uiText("PixAI 免费 CPU 服务会排队，180 秒可能不够；可调高等待上限，最长 600 秒。", "PixAI’s free CPU service may queue requests. Increase the timeout if 180 seconds is insufficient; maximum: 600 seconds.")), field(uiText("HF Token · 可选，留空保留", "HF Token · Optional; blank keeps the saved token"), token), this.dom.hfTokenStatus, clearLabel, this.dom.saveInterrogationConfig);
+    this.dom.captionFormatHint = element("div", "tk-pa-note", uiText("只影响 ToriiGate 的原始结果：简短文字便于阅读，结构化 JSON 按字段组织画面信息。最终提示词由 Skill 和扩写要求决定；切换反推来源即可不使用 ToriiGate。", "Affects only ToriiGate's raw output. Short text is easy to read; structured JSON organizes visual information by field. Skills and instructions govern the final prompt. Switch caption source to stop using ToriiGate."));
+    wrap.append(field(uiText("ToriiGate 原始返回格式", "ToriiGate original response format"), caption), this.dom.captionFormatHint, field(uiText("在线反推等待上限（秒）", "Online caption timeout (seconds)"), timeout), element("div", "tk-pa-note", uiText("PixAI 免费 CPU 服务会排队，180 秒可能不够；可调高等待上限，最长 600 秒。", "PixAI’s free CPU service may queue requests. Increase the timeout if 180 seconds is insufficient; maximum: 600 seconds.")), field(uiText("HF Token · 可选，留空保留", "HF Token · Optional; blank keeps the saved token"), token), this.dom.hfTokenStatus, clearLabel, this.dom.saveInterrogationConfig);
     return wrap;
   }
 
@@ -826,7 +1163,7 @@ export class PromptAgentUI {
   }
 
   buildReferences() {
-    const wrap = detail(uiText("创作资料核验", "Creation reference verification"));
+    const wrap = settingsGroup(uiText("资料库与角色检索", "Libraries and character lookup"));
     this.dom.referenceMode = element("select", "tk-pa-input");
     this.dom.referenceMode.setAttribute("aria-label", uiText("创作资料核验方式", "Reference verification mode"));
     this.dom.referenceMode.append(option("local", uiText("本地词库与人物库", "Local tag and character libraries")), option("online", uiText("本地优先 · 缺失标签联网核验", "Local first · Verify missing tags online")));
@@ -835,7 +1172,7 @@ export class PromptAgentUI {
       if (payload) await this.refreshMeta({ quiet: true });
     });
     wrap.append(field(uiText("核验方式", "Verification mode"), this.dom.referenceMode), element("div", "tk-pa-note", uiText("新创作使用 Danbooru 词库与 AnimaDex 人物库。联网仅复核本地缺失标签，不需要登录；未收录不会自动删除自然语言或自定义词。", "New creations use the Danbooru tag library and AnimaDex character library. Online verification only checks missing local tags and needs no login. Unlisted prose and custom tags are preserved.")), this.dom.saveReferences);
-    const catalog = detail(uiText("角色库自动更新 · 全项目共享", "Character catalog updates · Shared across nodes"));
+    const catalog = settingsGroup(uiText("角色库自动更新 · 全项目共享", "Character catalog updates · Shared across nodes"));
     const enabled = element("input"); enabled.type = "checkbox"; enabled.disabled = true;
     const missing = element("input"); missing.type = "checkbox"; missing.disabled = true;
     const note = element("div", "tk-pa-note", uiText("先读取更新状态。增量库独立保存，不覆盖随包库和人工别名；在线收录不代表模型训练过该角色。", "Load update status first. Additions are stored separately from shipped data and manual aliases. Catalog coverage does not prove model training coverage."));
@@ -846,18 +1183,46 @@ export class PromptAgentUI {
       note.textContent = uiText(`增量资料 ${state.characters} · 上次完整更新 ${last} · ${state.running ? "更新中" : "空闲"}`, `Supplemental records: ${state.characters} · Last complete update: ${last} · ${state.running ? "Updating" : "Idle"}`);
       if (state.load_error || Object.keys(state.errors || {}).length) note.textContent += " · " + (state.load_error || JSON.stringify(state.errors));
     };
-    const load = this.button(uiText("查看更新状态", "View update status"), () => this.operation(async () => render(await this.fetch("/catalog"))));
+    let pending = false;
+    let blocked = true;
+    const updateControls = () => {
+      enabled.disabled = missing.disabled = pending || blocked;
+      load.disabled = refresh.disabled = pending;
+      save.disabled = pending || blocked;
+    };
+    const run = async (path, body) => {
+      if (pending || this.disposed) return;
+      pending = true;
+      updateControls();
+      note.textContent = uiText("正在读取或更新角色库状态…", "Reading or updating catalog status…");
+      try {
+        const state = await this.fetch(path, body);
+        if (this.disposed) return;
+        render(state);
+        blocked = Boolean(state.load_error);
+        this.dom.catalogMaintenance.loaded = !blocked;
+        if (state.deferred) note.textContent += uiText(" · 当前生成任务或内存压力较高，本次未启动更新；空闲后可重试。", " · Generation or memory pressure deferred this update. Retry when idle.");
+        else if (path === "/catalog" && body) note.textContent += uiText(" · 设置已保存", " · Settings saved");
+      } catch (error) {
+        if (!this.disposed && error.name !== "AbortError") note.textContent = uiText("角色库操作失败：", "Catalog operation failed: ") + error.message;
+      } finally {
+        pending = false;
+        if (!this.disposed) updateControls();
+      }
+    };
+    const load = this.button(uiText("查看更新状态", "View update status"), () => run("/catalog"));
     const save = this.button(uiText("保存自动更新设置", "Save update settings"), () => {
       if (enabled.disabled) return;
-      return this.operation(async () => render(await this.fetch("/catalog", {enabled: enabled.checked, lookup_missing: missing.checked})));
+      return run("/catalog", {enabled: enabled.checked, lookup_missing: missing.checked});
     });
-    const refresh = this.button(uiText("立即后台补充", "Refresh in background"), () => this.operation(async () => {
-      const state = await this.fetch("/catalog/refresh", {}); render(state);
-      if (state.deferred) this.status(uiText("当前生成任务或内存压力较高，本次未启动更新；空闲后可重试。", "Generation or memory pressure deferred this update. Retry when idle."));
-    }));
+    const refresh = this.button(uiText("立即后台补充", "Refresh in background"), () => run("/catalog/refresh", {}));
+    for (const control of [enabled, missing, load, save, refresh]) control.dataset.keepEnabled = "true";
+    note.setAttribute("role", "status");
+    note.setAttribute("aria-live", "polite");
     catalog.append(field(uiText("每天使用角色库时自动检查（仅空闲时启动）", "Check daily when the catalog is used (start only when idle)"), enabled),
       field(uiText("角色查不到时在线补查并保存", "Look up missing characters online and save verified records"), missing), load, save, refresh, note);
-    this.dom.catalogMaintenance = { enabled, missing, load, save, refresh, note };
+    this.dom.catalogMaintenance = { enabled, missing, load, save, refresh, note, run, loaded: false };
+    updateControls();
     wrap.append(catalog);
     return wrap;
   }
@@ -973,7 +1338,7 @@ export class PromptAgentUI {
   }
 
   buildConfig() {
-    const wrap = detail(uiText("连接管理 · 地址、凭据与请求参数", "Connections · URLs, credentials and request parameters"));
+    const wrap = settingsGroup(uiText("连接管理 · 地址、凭据与请求参数", "Connections · URLs, credentials and request parameters"));
     this.dom.providerSettings = wrap;
     this.dom.config = {};
     wrap.append(element("div", "tk-pa-note", uiText("在此新建、编辑、删除和检测自己的 API 连接，或设置 DSH 接入。保存连接不会替其他节点切换模型；点击‘保存并用于此节点’才应用到本节点。", "Create, edit, delete and test API connections, or configure DSH discovery. Saving does not switch other nodes. Use Save and use on this node to select it here.")));
@@ -1002,7 +1367,7 @@ export class PromptAgentUI {
     const clearLabel = element("label", "tk-pa-check", uiText("清除本机保存的 API Key", "Clear saved API Key"));
     clearLabel.prepend(clearKey);
     wrap.append(this.dom.keyStatus, clearLabel);
-    const tuning = detail(uiText("请求参数", "Request parameters"));
+    const tuning = settingsGroup(uiText("请求参数", "Request parameters"));
     for (const [name, label, min, max, step] of [["temperature", "Temperature", 0, 2, 0.1], ["max_tokens", uiText("最大输出 Token", "Maximum output tokens"), 1, 131072, 1], ["timeout", uiText("超时（秒）", "Timeout (seconds)"), 1, 600, 1]]) {
       const control = element("input", "tk-pa-input");
       control.type = "number";
@@ -1015,7 +1380,8 @@ export class PromptAgentUI {
     const responseMode = element("select", "tk-pa-input");
     responseMode.append(option("json_schema", "JSON Schema"), option("json_object", "JSON Object"), option("text", uiText("兼容文本", "Compatible text")));
     this.dom.config.response_mode = responseMode;
-    tuning.append(field(uiText("响应模式", "Response mode"), responseMode));
+    tuning.append(field(uiText("结构化任务响应模式", "Structured-task response mode"), responseMode),
+      element("div", "tk-pa-note", uiText("用于需要结构化数据的任务。看图扩写按节点的「输出格式」向模型提出要求。", "Applies to tasks that need structured data. Image expansion uses the node’s Output format as guidance.")));
     for (const [name, label] of [["stream", uiText("流式传输", "Streaming")], ["disable_thinking", uiText("减少模型思考（支持时关闭）", "Reduce reasoning (disable where supported)")]]) {
       const control = element("input");
       control.type = "checkbox";
@@ -1024,7 +1390,7 @@ export class PromptAgentUI {
       check.prepend(control);
       tuning.append(check);
     }
-    tuning.append(element("div", "tk-pa-note", uiText("Grok 4.5／4.6／4.7 不能完全关闭思考；勾选后使用低强度，未勾选跟随服务默认。", "Grok 4.5 / 4.6 / 4.7 cannot fully disable reasoning. Enable this for low effort, or leave disabled for the service default.")));
+    tuning.append(element("div", "tk-pa-note", uiText("OpenCode Go 直连中，勾选后 DeepSeek V4 系列使用低思考强度，Grok、Gemini 等模型使用服务默认值。其他连接按接口支持情况发送关闭思考参数。", "For direct OpenCode Go requests, this uses low reasoning on DeepSeek V4 models. Grok, Gemini and other models use the service default. Other connections use their own reasoning controls.")));
     for (const [name, label] of [["proxy", uiText("代理 URL · 留空自动检测", "Proxy URL · Blank auto-detects")], ["api_key_env", uiText("API Key 环境变量名称", "API Key environment variable")]]) {
       const control = element("input", "tk-pa-input");
       this.dom.config[name] = control;
@@ -1156,6 +1522,14 @@ export class PromptAgentUI {
 
   updateActionState() {
     if (this.busy) return;
+    const options = this.interrogationOptions();
+    if (this.dom.expansion?.auto_expand) {
+      this.dom.expansion.auto_expand.disabled = false;
+      this.dom.expansion.auto_expand.checked = options.auto_expand ?? Boolean(options.reference_focus && options.reference_focus !== "full");
+      this.dom.expansionControls.hidden = !this.dom.expansion.auto_expand.checked;
+    }
+    this.renderReferenceFocus();
+    this.renderExpansionInstructionPresetState();
     if (this.dom.undo) this.dom.undo.disabled = this.history.length === 0;
     if (this.dom.retry) this.dom.retry.disabled = this.history.length === 0;
     const preset = this.meta.presets.find((item) => item.id === this.value("preset"));
@@ -1164,7 +1538,7 @@ export class PromptAgentUI {
     if (this.dom.deletePreset) this.dom.deletePreset.disabled = !editable;
     if (this.dom.copy) this.dom.copy.disabled = !String(this.value("approved_prompt"));
     if (this.dom.send && normalizeGenerationStrategy(this.value("generation_strategy")) === "native") {
-      this.dom.send.disabled = !this.selectedProviderSource().startsWith("dsh-") || this.nativeMeta?.available === false;
+      this.dom.send.disabled = this.usesLegacyNative() && (!this.selectedProviderSource().startsWith("dsh-") || this.nativeMeta?.available === false);
     } else if (this.dom.send) this.dom.send.disabled = false;
     this.updateProviderState();
     const image = parseImageDescriptor(this.value("interrogation_image"));
@@ -1270,7 +1644,7 @@ export class PromptAgentUI {
       if (this.disposed) return;
       this.meta = { ...this.meta, ...payload };
       this.renderMeta();
-      if (normalizeGenerationStrategy(this.value("generation_strategy")) === "native") await this.refreshNativeMeta();
+      if (this.usesLegacyNative()) await this.refreshNativeMeta();
       if (payload.provider_error) this.status(uiText(`模型连接不可用：${String(payload.provider_error)}`, `Model connection unavailable: ${String(payload.provider_error)}`), true);
       else if (!quiet) this.status(uiText("就绪 · 编辑成功后会保存最终 Prompt", "Ready · Successful edits save the Final Prompt"));
     } catch (error) { if (!this.disposed) this.status(uiText(`无法加载 Agent 配置：${error.message}`, `Could not load Agent settings: ${error.message}`), true); }
@@ -1400,6 +1774,7 @@ export class PromptAgentUI {
   }
 
   renderMeta() {
+    this.renderExpansionInstructionPresets();
     if (!this.node.properties?.tkPromptAgentDefaultApplied) {
       if ((!this.value("preset") || this.value("preset") === "default") && !String(this.value("current_prompt")).trim() && !this.history.length && this.meta.default_preset
         && this.meta.presets.some((entry) => entry.id === this.meta.default_preset)) this.write("preset", this.meta.default_preset);
@@ -1418,12 +1793,25 @@ export class PromptAgentUI {
     const picker = this.dom.expansion?.vision_provider;
     if (picker) {
       const selected = this.interrogationOptions().vision_provider || "current";
-      const nativeChoices = (this.meta.native_providers || []).map(item => option(item.id, [item.name || item.id, item.model].filter(Boolean).join(" · ")));
-      if (!nativeChoices.some(item => item.value === "dsh-active")) nativeChoices.push(option("dsh-active", uiText("DSH 当前模型 · 尚未连接，请打开连接管理", "Current DSH model · Not connected; open connection manager")));
-      picker.replaceChildren(option("current", uiText("已保存的默认连接 · ", "Saved default connection · ") + (this.meta.provider_source || "manual") + " · " + (this.meta.config?.model || uiText("未配置", "Not configured"))), option("manual", uiText("本机独立连接", "Local connection")), ...nativeChoices,
-        ...(this.meta.provider_presets || []).map(item => option(item.id, "API · " + (item.name || item.id))));
-      if (!Array.from(picker.children).some(item => item.value === selected)) picker.append(option(selected, selected + uiText("（当前连接不可用）", " (current connection unavailable)")));
+      const group = (label, choices) => {
+        const item = element("optgroup"); item.label = label; item.append(...choices); return item;
+      };
+      const nativeChoices = (this.meta.native_providers || []).map(item => option(item.id,
+        item.id === "dsh-active" ? uiText("跟随 DSH 当前连接", "Follow the current DSH connection") : connectionDisplayName(item).replace(/^DSH\s+/, "")));
+      if (!nativeChoices.some(item => item.value === "dsh-active")) nativeChoices.unshift(option("dsh-active", uiText("跟随 DSH 当前连接 · 尚未接入", "Follow the current DSH connection · Not connected")));
+      const savedChoices = (this.meta.provider_presets || []).map(item => {
+        const choice = option(item.id, connectionDisplayName(item));
+        choice.title = item.name; return choice;
+      });
+      picker.replaceChildren(option("current", uiText("跟随全局默认连接", "Follow global default connection")),
+        group(uiText("DSH 连接 · 实时读取配置", "DSH connections · Live configuration"), nativeChoices),
+        group(uiText("API 连接 · 本机保存", "API connections · Saved locally"), [option("manual", uiText("本机默认 API", "Default local API")), ...savedChoices]));
+      if (!Array.from(picker.querySelectorAll("option")).some(item => item.value === selected)) picker.append(option(selected, selected + uiText("（当前连接不可用）", " (current connection unavailable)")));
       picker.value = selected;
+      const canonical = selected === "current" ? (this.meta.provider_source || this.meta.active_provider || "manual") : selected;
+      const cached = this.modelCatalogs?.get(selected) || this.modelCatalogs?.get(canonical)
+        || this.node.properties?.tkPromptAgentModelCatalogs?.[selected] || this.node.properties?.tkPromptAgentModelCatalogs?.[canonical];
+      if (cached) this.renderVisionModels(cached, selected);
     }
     this.updateModelHint();
     this.renderSections();
@@ -1472,8 +1860,11 @@ export class PromptAgentUI {
     const notice = online ? uiText("图片会发送到所选服务。", "Images are sent to the selected service.") : uiText("在本机识别，不发送图片到在线服务。", "Processed locally without sending images to an online service.");
     if (this.dom.sourceHint) this.dom.sourceHint.textContent = [notice, source?.note].filter(Boolean).join(" ");
     if (this.dom.interrogationConfig.caption_type?.parentElement) this.dom.interrogationConfig.caption_type.parentElement.hidden = this.value("interrogation_source") !== "toriigate-online";
+    if (this.dom.captionFormatHint) this.dom.captionFormatHint.hidden = this.value("interrogation_source") !== "toriigate-online";
     if (this.dom.interrogationConfig.wd14_model?.parentElement) this.dom.interrogationConfig.wd14_model.parentElement.hidden = this.value("interrogation_source") !== "local-wd14";
     const tagger = ["local-wd14", "pixai-online"].includes(this.value("interrogation_source"));
+    if (this.dom.onlineCaptionSettings) this.dom.onlineCaptionSettings.hidden = !this.value("interrogation_source").endsWith("-online");
+    if (this.dom.filters?.watermarks?.parentElement?.parentElement) this.dom.filters.watermarks.parentElement.parentElement.hidden = !tagger;
     for (const name of ["threshold", "character_threshold"]) if (this.dom.interrogationConfig[name]?.parentElement) this.dom.interrogationConfig[name].parentElement.hidden = !tagger;
   }
 
@@ -1492,12 +1883,15 @@ export class PromptAgentUI {
       if (controls[name]) controls[name].value = String(options[name] ?? fallback);
     }
     if (controls.wd14_model && options.model) controls.wd14_model.value = options.model;
-    for (const [name, fallback] of [["expansion_mode", "faithful"], ["vision_provider", "current"], ["expansion_instruction", ""], ["vision_model", ""], ["output_char_limit", 4000]]) {
+    for (const [name, fallback] of [["output_format", "auto"], ["vision_provider", "current"], ["expansion_instruction", ""], ["vision_model", ""], ["output_char_limit", 4000]]) {
       if (this.dom.expansion?.[name]) this.dom.expansion[name].value = String(options[name] ?? fallback);
     }
-    if (this.dom.expansion?.auto_expand) this.dom.expansion.auto_expand.checked = options.auto_expand === true;
+    this.renderExpansionInstructionPresets();
+    if (this.dom.expansion?.auto_expand) this.dom.expansion.auto_expand.checked = options.auto_expand ?? Boolean(options.reference_focus && options.reference_focus !== "full");
+    if (this.dom.expansion?.dsh_transport) this.dom.expansion.dsh_transport.value = this.dshTransport();
     for (const [key, control] of Object.entries(this.dom.filters || {})) control.checked = options.tag_filters?.[key] ?? (key === "watermarks");
     if (this.dom.characterQuery) this.dom.characterQuery.value = options.character_query || "";
+    this.renderReferenceFocus();
     if (this.dom.expansion?.preserve_identity) this.dom.expansion.preserve_identity.checked = options.preserve_identity !== false;
     if (this.dom.expansion?.lookup_source_characters) this.dom.expansion.lookup_source_characters.checked = options.lookup_source_characters !== false;
   }
@@ -1540,6 +1934,7 @@ export class PromptAgentUI {
   renderInterrogationResult() {
     if (!this.dom.rawInterrogation) return;
     const result = this.interrogationResult;
+    this.dom.interrogationCandidate.hidden = !result;
     if (this.dom.modelUsage) {
       const usage = result?.model_usage;
       const options = this.interrogationOptions();
@@ -1650,7 +2045,7 @@ export class PromptAgentUI {
     const skills = Array.isArray(this.meta.skills) ? this.meta.skills : [];
     const item = skills.find((entry) => entry.id === this.selectedSkillId())
       || (this.meta.profiles || []).find((entry) => entry.id === this.value("profile"));
-    if (this.dom.profile) this.dom.profile.title = item?.label || this.selectedSkillId() || uiText("扩写 Skill", "Expansion Skill");
+    if (this.dom.profile) this.dom.profile.title = [item?.label || this.selectedSkillId() || uiText("扩写 Skill", "Expansion Skill"), item?.description || item?.style || ""].filter(Boolean).join(" · ");
     if (!this.dom.profileHint) return;
     if (!item) { this.dom.profileHint.textContent = ""; return; }
     const source = item.source === "dsh" ? "DSH skill" : item.source === "builtin" ? uiText("内置", "Built-in") : "";
@@ -1790,8 +2185,8 @@ export class PromptAgentUI {
     this.dom.workflow.hidden = !Array.isArray(workflow?.steps) || !workflow.steps.length;
     this.dom.workflowSteps.replaceChildren(...this.workflowList(workflow).children);
     const strategy = normalizeGenerationStrategy(this.value("generation_strategy"));
-    if (this.dom.nativeSettings) this.dom.nativeSettings.hidden = strategy !== "native";
-    if (this.dom.nativeProgress && strategy !== "native") this.dom.nativeProgress.hidden = true;
+    if (this.dom.nativeSettings) this.dom.nativeSettings.hidden = !this.usesLegacyNative();
+    if (this.dom.nativeProgress && !this.usesLegacyNative()) this.dom.nativeProgress.hidden = true;
     for (const [id, button] of Object.entries(this.dom.generationStrategies || {})) {
       const selected = id === strategy;
       button.setAttribute("aria-pressed", String(selected));
@@ -1804,6 +2199,8 @@ export class PromptAgentUI {
       this.dom.workflowHint.hidden = strategy === "guided" && mode !== "create" && mode !== "optimize";
       this.dom.workflowHint.textContent = mode === "optimize"
         ? uiText("仅做去重与格式整理，保留画面内容，不调用 LLM。", "Deduplicate and format only, preserving visual content without an LLM call.")
+        : strategy === "native" && !this.usesLegacyNative()
+          ? uiText("使用所选 DSH 连接的工具和规则。任务完成后回填 Final Prompt，会话不进入 DSH 历史。", "Uses the selected DSH connection's tools and rules. The result fills Final Prompt without adding a chat to DSH history.")
         : strategy === "native"
           ? uiText("由 DSH 原生会话按 skill 流程创作，并可执行检索与校对工具。实际过程在 DSH 中记录；完成后回填 Final Prompt。", "A DSH native session follows the Skill process and can use lookup and checking tools. DSH records the activity; the completed result fills Final Prompt.")
         : strategy === "direct"
@@ -1869,16 +2266,45 @@ export class PromptAgentUI {
         || (this.meta.provider_presets || []).find(item => item.id === selection.source)?.config;
     const model = selection.model || connection?.model;
     this.dom.modelHint.textContent = uiText("生效模型：", "Active model: ") + (model || uiText("连接未提供默认模型，请填写模型 ID", "No connection default model; enter a model ID")) + uiText("。仅影响本节点，下次请求使用；图片任务需要模型支持图片输入。", ". Applies only to this node’s next request. Image tasks require image input support.");
+    const source = this.selectedProviderSource();
+    if (this.dom.dshTransportField) this.dom.dshTransportField.hidden = !source.startsWith("dsh-");
+    const catalog = this.modelCatalogs?.get(selection.source) || this.modelCatalogs?.get(source)
+      || this.node.properties?.tkPromptAgentModelCatalogs?.[selection.source] || this.node.properties?.tkPromptAgentModelCatalogs?.[source] || [];
+    if (source.startsWith("dsh-") && this.dshTransport() === "agent" && catalog.some(item => item.id === model && item.dsh_configured === false)) {
+      this.dom.modelHint.textContent += uiText(" 此模型已由服务发现，但 DSH 配置未登记，Agent 可能返回 UNKNOWN_MODEL。可在 DSH 登记，或明确切换上方请求方式为 API 直连；不会自动切换。", " The service advertises this model, but DSH has not configured it; Agent calls may return UNKNOWN_MODEL. Configure it in DSH or explicitly select direct API above. Nothing switches automatically.");
+    }
+    if (source.startsWith("dsh-") && this.dshTransport() === "direct") {
+      this.dom.modelHint.textContent += uiText(" 看图使用与 Canvas 相同的 API 直连。OpenCode Go 的 Grok、Gemini 直连沿用服务默认思考强度。", " Image tasks use the same direct API route as Canvas. Grok and Gemini on OpenCode Go use the service’s default reasoning effort.");
+    }
+    if (this.usesLegacyNative()) {
+      this.dom.modelHint.textContent += uiText(" 创作目前选中旧版 DSH 原生运行。若创作也要走 API 直连，请切换创作方式。", " Creation is set to legacy DSH native execution. Change the generation strategy to use direct API for creation as well.");
+    }
     if (this.dom.expansion?.vision_model) this.dom.expansion.vision_model.placeholder = connection?.model ? uiText("默认：", "Default: ") + connection.model : uiText("填写该连接的模型 ID", "Enter a model ID for this connection");
   }
 
   modelSelection() {
     const options = this.interrogationOptions();
-    return { source: options.vision_provider || "current", model: options.vision_model || "" };
+    return { source: options.vision_provider || "current", model: options.vision_model || "",
+      ...(this.selectedProviderSource().startsWith("dsh-") && this.dshTransport() === "agent" ? { dsh_transport: "agent" } : {}) };
+  }
+
+  dshTransport() {
+    return this.interrogationOptions().dsh_transport || "direct";
+  }
+
+  imageRequestOptions() {
+    const options = this.interrogationOptions();
+    if (this.selectedProviderSource().startsWith("dsh-")) options.dsh_transport = this.dshTransport();
+    return options;
+  }
+
+  usesLegacyNative() {
+    return normalizeGenerationStrategy(this.value("generation_strategy")) === "native"
+      && this.dshTransport() === "direct";
   }
 
   selectedProviderSource() {
-    const source = this.modelSelection().source;
+    const source = this.interrogationOptions().vision_provider || "current";
     return source === "current" ? this.meta.provider_source || "manual" : source;
   }
 
@@ -1889,8 +2315,10 @@ export class PromptAgentUI {
         this.status(uiText("请先在模型连接来源中选用一个 DSH 连接。", "Choose a DSH connection first."), true);
         return;
       }
-      if (this.nativeSettingsDirty) { this.status(uiText("请先保存 DSH 原生设置，再发送指令。", "Save DSH native settings before sending an instruction."), true); return; }
-      if (this.nativeMeta?.available === false) { this.status(uiText(`DSH 原生不可用：${this.nativeMeta.error || uiText("请检查 DSH 是否正在运行", "Check that DSH is running")}`, `DSH native unavailable: ${this.nativeMeta.error || uiText("请检查 DSH 是否正在运行", "Check that DSH is running")}`), true); return; }
+      if (this.usesLegacyNative()) {
+        if (this.nativeSettingsDirty) { this.status(uiText("请先保存 DSH 原生设置，再发送指令。", "Save DSH native settings before sending an instruction."), true); return; }
+        if (this.nativeMeta?.available === false) { this.status(uiText(`DSH 原生不可用：${this.nativeMeta.error || uiText("请检查 DSH 是否正在运行", "Check that DSH is running")}`, `DSH native unavailable: ${this.nativeMeta.error || uiText("请检查 DSH 是否正在运行", "Check that DSH is running")}`), true); return; }
+      }
     }
     if (!String(this.value("user_instruction")).trim() && !["optimize", "convert"].includes(this.value("mode"))) { this.status(uiText("请先填写你的指令。", "Enter an instruction first."), true); return; }
     const startNew = !String(this.value("current_prompt")).trim() && !!String(this.value("user_instruction")).trim();
@@ -1901,7 +2329,7 @@ export class PromptAgentUI {
     }
     return this.operation(async (capture) => {
       const strategy = normalizeGenerationStrategy(this.value("generation_strategy"));
-      const operation = strategy === "native" ? this.beginNativeRun(capture) : null;
+      const operation = this.usesLegacyNative() ? this.beginNativeRun(capture) : null;
       try {
         const payload = await this.runTask("/edit", {
       session_id: this.session, revision: this.revision, profile: this.value("profile"), mode: this.value("mode"),
@@ -1930,7 +2358,8 @@ export class PromptAgentUI {
         session_id: this.session, revision: this.revision, profile: this.value("profile"),
         layout: { draft, llm_expand: true, ...(indices ? { indices } : {}) }, preview_only: true,
         instruction: instruction || this.interrogationOptions().expansion_instruction || "",
-        options: this.interrogationOptions(), image, locks: parseSectionIds(this.value("locked_sections")),
+        options: this.imageRequestOptions(), image, locks: parseSectionIds(this.value("locked_sections")),
+        custom_instructions: this.value("custom_instructions"),
       });
       if (!canApply()) return { ...preview, prompt: undefined,
         message: uiText("画布已修改，本轮扩写未覆盖当前编辑。", "Canvas changed; current edits were preserved.") };
@@ -1951,11 +2380,12 @@ export class PromptAgentUI {
     return this.operation(() => this.runTask("/layout-accept", {
       session_id: this.session, revision: this.revision, profile: this.value("profile"),
       layout: { draft, llm_expand: false }, options: this.interrogationOptions(),
+      custom_instructions: this.value("custom_instructions"),
       locks: parseSectionIds(this.value("locked_sections")),
     }));
   }
 
-  async uploadImage(file) {
+  async uploadImage(file, { folder = "", type = "input", current = () => true } = {}) {
     if (!file || this.busy) return;
     if (file.type && !file.type.startsWith("image/")) { this.status(uiText("请选择图片文件。", "Choose an image file."), true); return; }
     const payload = await this.operation(async () => {
@@ -1963,7 +2393,8 @@ export class PromptAgentUI {
       if (!api?.fetchApi) throw new Error(uiText("ComfyUI API 尚未就绪，请刷新页面", "ComfyUI API is not ready. Refresh the page."));
       const form = new FormData();
       form.append("image", file, file.name || "clipboard.png");
-      form.append("type", "input");
+      form.append("type", type);
+      if (folder) form.append("subfolder", folder);
       form.append("overwrite", "false");
       const controller = new AbortController();
       this.controllers.add(controller);
@@ -1976,19 +2407,40 @@ export class PromptAgentUI {
         return { image };
       } finally { this.controllers.delete(controller); }
     }, uiText("图片已上传，可以开始反推。", "Image uploaded. Ready to caption."));
-    if (!payload) return;
+    if (!payload || !current()) return false;
     this.write("interrogation_image", JSON.stringify(payload.image));
     this.invalidate();
     this.interrogationResult = null;
     this.renderImage();
     this.renderInterrogationResult();
+    return true;
+  }
+
+  async useGalleryReference(file, current) {
+    await this.ready;
+    if (!current() || this.disposed) return false;
+    const uploaded = await this.uploadImage(file, { folder: "tk-gallery", current });
+    if (!uploaded) return false;
+    const options = this.interrogationOptions();
+    if (options.auto_expand === undefined) this.writeExpansionOption("auto_expand", true);
+    this.setTab("interrogate");
+    this.dom.imageUpload.open = true;
+    this.restoreInterrogationOptions();
+    return true;
   }
 
   async interrogate() {
     const image = parseImageDescriptor(this.value("interrogation_image"));
     if (!image) { this.status(uiText("请先上传或粘贴一张图片；IMAGE 连线在运行节点时读取。", "Upload or paste an image first. The IMAGE connection is read when the node runs."), true); return; }
+    const options = this.imageRequestOptions();
+    if (options.auto_expand !== false && options.reference_focus === "replacement" && !options.replacement_target?.trim()) {
+      this.status(uiText("请填写要换成的角色。", "Enter a replacement character."), true);
+      this.dom.replacementTarget?.focus();
+      return;
+    }
     const payload = await this.operation(() => this.runTask("/interrogate", {
-      session_id: this.session, profile: this.value("profile"), source: this.value("interrogation_source"), image, options: this.interrogationOptions(),
+      session_id: this.session, profile: this.value("profile"), source: this.value("interrogation_source"), image, options,
+      custom_instructions: this.value("custom_instructions"),
     }), uiText("反推完成 · 确认后更新 Final Prompt。", "Captioning complete · Confirm to update Final Prompt."));
     if (!payload) return;
     this.interrogationResult = payload;
@@ -2006,7 +2458,7 @@ export class PromptAgentUI {
       this.status(uiText("正在结合原图与反推结果扩写…", "Expanding from the image and its caption / tags…"));
       return this.runTask("/expand-interrogation", {
         session_id: this.session, profile: this.value("profile"), observation_id: observation.observation_id,
-        options: this.interrogationOptions(),
+        options: this.imageRequestOptions(), custom_instructions: this.value("custom_instructions"),
       });
     }, uiText("看图扩写完成 · 确认候选后更新 Final Prompt。", "Image expansion complete · Confirm the candidate to update Final Prompt."));
     if (!payload || this.interrogationResult?.observation_id !== observation.observation_id) return;
@@ -2016,14 +2468,18 @@ export class PromptAgentUI {
   }
 
   async acceptInterrogation(action) {
-    const prompt = this.interrogationResult?.formatted_prompt;
+    const { formatted_prompt: prompt, expanded } = this.interrogationResult ?? {};
     if (!prompt?.trim()) return;
     const payload = await this.operation(() => this.fetch("/accept-interrogation", {
       session_id: this.session, revision: this.revision, profile: this.value("profile"), prompt, action,
+      ...(expanded ? { preserve_output_format: true } : {}),
       ...(this.selectedSkillId() ? { expansion_skill: this.selectedSkillId() } : {}),
       locks: parseSectionIds(this.value("locked_sections")),
     }));
     if (payload) {
+      if (expanded && !this.interrogationOptions().output_format) {
+        this.write("interrogation_options", JSON.stringify({ ...this.interrogationOptions(), output_format: "auto" }));
+      }
       this.write("mode", "modify");
       this.restoreEditors();
       this.status(uiText("反推结果已确认 · 已更新 Final Prompt，可在创作页继续修改。", "Caption confirmed · Final Prompt updated. Continue editing in Create."));
@@ -2047,7 +2503,8 @@ export class PromptAgentUI {
   }
 
   async sessionAction(action) {
-    const retryNative = action === "retry" && (normalizeGenerationStrategy(this.value("generation_strategy")) === "native" || this.history.at(-1)?.workflow?.id === "dsh-native");
+    const retryNative = action === "retry" && this.dshTransport() === "direct"
+      && (this.usesLegacyNative() || this.history.at(-1)?.workflow?.id === "dsh-native");
     const payload = await this.operation(async (capture) => {
       const operation = retryNative ? this.beginNativeRun(capture) : null;
       try {
@@ -2112,11 +2569,14 @@ export class PromptAgentUI {
     if (payload) {
       this.dom.config.api_key.value = ""; this.dom.config.clear_api_key.checked = false;
       if (editor) editor.id = savedId;
+      const catalog = editor?.modelCatalogs.get(id);
+      if (catalog) editor.modelCatalogs.set(savedId, catalog);
       if (useOnNode) {
         this.writeExpansionOption("vision_provider", savedId);
         this.writeExpansionOption("vision_model", "");
       }
       await this.refreshMeta({ quiet: true });
+      if (catalog) this.renderVisionModels(catalog, savedId);
       if (editor) editor.message.textContent = useOnNode ? uiText("已保存并用于此节点，下次请求生效。", "Saved and selected for this node; applies to the next request.") : uiText("连接已保存；其他节点的选择保持不变。", "Connection saved. Other nodes keep their selections.");
     } else if (editor) editor.message.textContent = this.dom.status?.textContent || uiText("保存失败。", "Save failed.");
   }
@@ -2165,6 +2625,9 @@ export class PromptAgentUI {
       this.write("interrogation_options", JSON.stringify({ ...this.interrogationOptions(), expansion_skill: "dsh:moss-image-prompt-enhancer" }));
     }
     if (interrogation && typeof interrogation === "object") {
+      if (interrogation.expanded && !this.interrogationOptions().output_format) {
+        this.write("interrogation_options", JSON.stringify({ ...this.interrogationOptions(), output_format: "auto" }));
+      }
       this.interrogationResult = interrogation;
       this.renderInterrogationResult();
     }
@@ -2184,6 +2647,7 @@ export class PromptAgentUI {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    this.dom.expansionPresetDialog?.remove();
     this.progressAPI?.removeEventListener?.("tk_prompt_agent_interrogation", this.interrogationProgressListener);
     for (const [type, listener] of Object.entries(this.graphListeners || {})) this.progressAPI?.removeEventListener?.(type, listener);
     this.invalidate();

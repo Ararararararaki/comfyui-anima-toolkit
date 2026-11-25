@@ -25,6 +25,7 @@ class Runtime:
         # 扩写 skill：内置（复用 profile 规则）+ DSH skills 目录里的 SKILL.md
         self.skills = SkillRegistry(self.profiles)
         self.presets = PresetStore(directory / "presets.json")
+        self.expansion_presets = PresetStore(directory / "expansion_presets.json", builtins=[])
         self.sessions = SessionStore(directory / "sessions")
         self.native_source = native_source or NativeConfigSource()
         from .native_execution import NativeExecutor
@@ -166,6 +167,18 @@ class Runtime:
         source, model = selection.get("source", "current"), selection.get("model", "")
         if not isinstance(source, str) or not isinstance(model, str) or len(model) > 256 or any(ord(c) < 32 for c in model):
             raise AgentError("模型连接或模型 ID 无效。")
+        active = self.preferences()["provider_source"] if source == "current" else source
+        if selection.get("dsh_transport") == "agent" and active.startswith("dsh-"):
+            from .native_execution import _local_url
+            if not self.connections.dsh_settings()["enabled"]:
+                raise AgentError("请先在连接管理中启用 DSH。")
+            info = self.native_source.describe(active)
+            chosen = model.strip() or info.get("model")
+            if not chosen:
+                raise AgentError("请在节点选择此 DSH 连接的模型。")
+            descriptor = read_json(self.native.descriptor, {})
+            host = _local_url(os.environ.get("TK_DSH_AGENT_URL") or descriptor.get("hostWebUrl") or "http://127.0.0.1:3080")
+            return {**self.config.load(), "agent_host": host.rstrip("/"), "agent_provider": info["provider"], "model": chosen}
         if source == "current":
             config = self.provider_config()
         elif source == "manual":
@@ -182,8 +195,9 @@ class Runtime:
         return {**config, **({"model": model.strip()} if model.strip() else {})}
 
     def request_provider(self, request):
+        from .dsh_agent import prompt_provider
         selection = request.get("model_selection")
-        provider = OpenAICompatibleProvider(self.model_config(selection))
+        provider = prompt_provider(self.model_config(selection), OpenAICompatibleProvider)
         provider.require_model_match = bool(selection and selection.get("model", "").strip())
         return provider
 
@@ -254,6 +268,7 @@ class Runtime:
                 "skills": self.skills.list_public(),
                 "sections": [{"id": name, "label": label} for name, label in SECTION_LABELS.items()],
                 "presets": [{**p, "builtin": p["id"] in builtins} for p in self.presets.all()],
+                "expansion_presets": self.expansion_presets.all(),
                 "config": config, "manual_config": self.config.public(), "provider_presets": self.provider_presets(), **self.preferences(),
                 "native_providers": self.native_source.public(), "provider_error": provider_error,
                 "dsh_connection": self.connections.dsh_status(),

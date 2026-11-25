@@ -10,7 +10,7 @@ import threading
 import time
 from uuid import uuid4
 
-from .errors import AgentError, SessionConflict
+from .errors import AgentError, SessionConflict, is_displayable_agent_error
 from .storage import identifier
 
 _current = ContextVar("prompt_agent_execution", default=None)
@@ -99,17 +99,26 @@ class ExecutionCore:
             if selection is None and isinstance(options, dict):
                 selection = {"source": options.get("vision_provider", "current"),
                              "model": options.get("vision_model", "")}
+                if options.get("dsh_transport"):
+                    selection["dsh_transport"] = options["dsh_transport"]
             local_layout = kind == "layout-accept" and isinstance(request.get("layout"), dict) and request["layout"].get("llm_expand") is False
+            from .image_options import auto_expand_enabled
+            tags_only = (kind in {"interrogate", "interrogate-accept"} and isinstance(options, dict)
+                         and (request.get("source") or "local-wd14") in {"local-wd14", "pixai-online", "toriigate-online"}
+                         and not auto_expand_enabled(options))
             # Native Relay owns its model adapters and credentials. Requiring
             # a readable Chat Completions config first prevents otherwise valid
             # DSH installations from using their native Agent.
-            native = kind == "edit" and request.get("generation_strategy") == "native"
+            native = (kind == "edit" and request.get("generation_strategy") == "native"
+                      and (not isinstance(selection, dict) or selection.get("dsh_transport") != "agent"))
             if native and selection is not None and (not isinstance(selection, dict) or
                     not isinstance(selection.get("source", "current"), str) or not isinstance(selection.get("model", ""), str)):
                 raise AgentError("模型连接或模型 ID 无效。")
-            config = ({"model": ""} if local_layout else
+            config = ({"model": ""} if local_layout or tags_only else
                       {**self.runtime.config.load(), "model": (selection or {}).get("model", "") or "DSH"} if native else
                       self.runtime.model_config(selection))
+            if kind == "edit" and request.get("generation_strategy") == "native" and not native and not config.get("agent_host"):
+                raise AgentError("请先在模型连接来源中选用一个 DSH 连接。")
             job = Job(uuid4().hex, sid, config.get("model", ""))
             self.jobs[job.id] = job
             job.task = asyncio.create_task(self._run(job, kind, request, config, tensor))
@@ -169,8 +178,11 @@ class ExecutionCore:
             elif kind == "expand-interrogation":
                 result = await self.runtime.interrogation.expand(request)
             else:
+                image_request = {k: v for k, v in request.items() if k not in {"revision", "action", "locks", "model_selection"}}
+                if image_request.get("custom_instructions") == "":
+                    image_request.pop("custom_instructions")
                 result = await self.runtime.interrogation.run(
-                    {k: v for k, v in request.items() if k not in {"revision", "action", "locks"}}, tensor=tensor)
+                    image_request, tensor=tensor)
                 if kind == "interrogate-accept":
                     if result.get("expansion_error"):
                         raise AgentError("标签反推已完成，但看图扩写失败：" + result["expansion_error"])
@@ -181,6 +193,7 @@ class ExecutionCore:
                         "session_id": job.session, "revision": request["revision"],
                         "profile": request["profile"], "prompt": result["formatted_prompt"],
                         "action": request["action"], "locks": request.get("locks", []),
+                        **({"preserve_output_format": True} if result.get("expanded") else {}),
                         "expansion_skill": request.get("options", {}).get("expansion_skill", "")})
                     warnings = [*approved.get("warnings", []), *result.get("quality_warnings", [])]
                     result = {**approved, "interrogation": result, "warnings": warnings,
@@ -193,7 +206,11 @@ class ExecutionCore:
             job.error = error if isinstance(error, SessionConflict) else AgentError(
                 f"任务 {job.id[:8]}，阶段 {job.phase}：{error}")
             job.status = "failed"
-        except Exception:
+        except Exception as error:
+            if is_displayable_agent_error(error):
+                job.error = AgentError(f"任务 {job.id[:8]}，阶段 {job.phase}：{error}")
+                job.status = "failed"
+                return
             logging.getLogger(__name__).exception("Prompt Agent task %s failed in %s", job.id, job.phase)
             job.error = AgentError(f"任务 {job.id[:8]}，阶段 {job.phase}：内部错误，本轮未确认，请检查服务端日志。")
             job.status = "failed"

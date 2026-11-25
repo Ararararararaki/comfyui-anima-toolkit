@@ -21,8 +21,26 @@ export interface ContextMenuGroup {
 
 let _activeMenu: HTMLElement | null = null
 let _activeSubMenu: HTMLElement | null = null
+let _subMenuParent: HTMLElement | null = null
 let _subMenuTimer: number | null = null
 let _keyboardOrigin: HTMLElement | null = null
+
+function fitMenu(menu: HTMLElement, x: number, y: number, parent?: DOMRect): void {
+  const inset = 8, width = window.innerWidth, height = window.innerHeight
+  menu.style.maxWidth = `${Math.max(0, width - inset * 2)}px`
+  menu.style.maxHeight = `${Math.max(0, height - inset * 2)}px`
+  const w = menu.offsetWidth, h = menu.offsetHeight
+  if (parent && x + w > width - inset) x = parent.left - w
+  menu.style.left = `${Math.max(inset, Math.min(x, width - w - inset))}px`
+  menu.style.top = `${Math.max(inset, Math.min(y, height - h - inset))}px`
+}
+
+function followSubMenu(): void {
+  if (!_activeSubMenu || !_subMenuParent || !_activeMenu) return
+  const anchor = _subMenuParent.getBoundingClientRect(), menu = _activeMenu.getBoundingClientRect()
+  if (anchor.bottom <= menu.top || anchor.top >= menu.bottom) { closeSubMenu(); return }
+  fitMenu(_activeSubMenu, anchor.right, anchor.top, anchor)
+}
 
 function bindMenuKeys(menu: HTMLElement, parent?: HTMLElement): void {
   menu.addEventListener('keydown', event => {
@@ -171,25 +189,14 @@ export function openContextMenu(
 
   document.body.appendChild(menu)
   _activeMenu = menu
+  menu.addEventListener('scroll', followSubMenu, { passive: true })
   bindMenuKeys(menu)
   if (focus) menu.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')?.focus()
 
   // 确保菜单在视口内
   requestAnimationFrame(() => {
-    const rect = menu.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-
-    let adjustedX = x
-    let adjustedY = y
-
-    if (rect.right > vw) adjustedX = vw - rect.width - 4
-    if (rect.bottom > vh) adjustedY = vh - rect.height - 4
-    if (adjustedX < 4) adjustedX = 4
-    if (adjustedY < 4) adjustedY = 4
-
-    menu.style.left = `${adjustedX}px`
-    menu.style.top = `${adjustedY}px`
+    if (_activeMenu !== menu) return
+    fitMenu(menu, x, y)
     menu.classList.add('context-menu-visible')
   })
 }
@@ -241,24 +248,19 @@ function openSubMenu(parentEl: HTMLElement, items: ContextMenuAction[], parentX:
   sub.style.cssText = `left:${parentRect.right}px;top:${parentRect.top}px;`
 
   requestAnimationFrame(() => {
-    const rect = sub.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    let l = parentRect.right
-    let t = parentRect.top
-    if (rect.right > vw) l = parentRect.left - rect.width
-    if (rect.bottom > vh) t = vh - rect.height - 4
-    sub.style.left = `${l}px`
-    sub.style.top = `${t}px`
+    if (_activeSubMenu !== sub) return
+    fitMenu(sub, parentRect.right, parentRect.top, parentRect)
     sub.classList.add('context-menu-visible')
   })
 
   document.body.appendChild(sub)
   _activeSubMenu = sub
+  _subMenuParent = parentEl
   bindMenuKeys(sub, parentEl)
 }
 
 function closeSubMenu() {
+  _subMenuParent = null
   if (_activeSubMenu) {
     _activeSubMenu.remove()
     _activeSubMenu = null

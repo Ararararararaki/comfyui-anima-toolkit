@@ -10,10 +10,12 @@ import re
 
 # 4: the same prompt-provenance record consumer landed in anima_gallery.build_entry, so the
 #    index semantics changed again (record-first prompt, static graph as fallback).
-PARSER_VERSION = 9
+PARSER_VERSION = 10
 _SEPARATORS = {"逗号 ,": ", ", "空格": " ", "换行": "\n", "无": ""}
 _CONTENT_KEYS = ("text", "prompt", "value", "positive", "negative", "text_g", "text_l", "clip_l", "t5xxl", "natural_language", "tags")
 _IMAGE_KEYS = {"images", "image", "samples", "latent", "latent_image", "pixels", "input_image", "image_a", "image_b", "image1", "image2", "image_1", "image_2", "latents"}
+_IMAGE_KEYS.update(f'image{i}' for i in range(3, 9))
+_IMAGE_KEYS.update(f'image_{i}' for i in range(3, 9))
 
 
 def is_image_save_type(node_type):
@@ -62,31 +64,40 @@ def image_dependency_nodes(graph, output_node_id):
     root = nodes.get(output_node_id)
     if not root or not any(key in root['refs'] for key in ('images', 'image')):
         return set(), ['保存节点未提供可核验的图像输入']
-    visited, active, warnings = set(), set(), []
+    return _image_dependencies(nodes, output_node_id)
+
+
+def _image_dependencies(nodes, root_id):
+    """At opaque routing, retain ancestors common to EVERY possible branch.
+
+    This proves common sampling ancestry without guessing the selected image.
+    Branch-only stages never leak into the saved prompt record.
+    """
+    memo, active, warnings = {}, set(), []
     def visit(node_id):
         if node_id in active:
             warnings.append('图像依赖包含循环')
-            return
-        if node_id in visited:
-            return
-        if len(visited) >= 4096 or len(active) >= 256:
+            return set()
+        if node_id in memo:
+            return memo[node_id]
+        if len(memo) + len(active) >= 4096 or len(active) >= 256:
             warnings.append('图像依赖超过解析上限')
-            return
+            return set()
         node = nodes.get(node_id)
         if node is None:
             warnings.append('图像依赖引用缺失节点')
-            return
-        visited.add(node_id)
+            return set()
         edges = [edge for key, edge in node['refs'].items()
                  if key in _IMAGE_KEYS or node['inputTypes'].get(key) in ('IMAGE', 'LATENT')]
-        if len(edges) > 1:
-            warnings.append('未记录图像分流的实际选择；更早阶段未补猜')
-            return
         active.add(node_id)
-        for edge in edges:
-            visit(edge[0])
+        branches = [visit(edge[0]) for edge in edges]
+        shared = set.intersection(*branches) if branches else set()
+        if len(edges) > 1:
+            warnings.append('图像分流仅恢复所有输入共有的生成阶段' if shared else '未记录图像分流的实际选择；更早阶段未补猜')
         active.remove(node_id)
-    visit(output_node_id)
+        memo[node_id] = {node_id} | shared
+        return memo[node_id]
+    visited = visit(root_id)
     return visited, list(dict.fromkeys(warnings))[:64]
 
 
@@ -486,8 +497,16 @@ class _Parser:
                 "latentupscale", "latentupscaleby", "imagescale", "imagescaleby", "reroute",
                 "imageblend", "imagecompositemasked", "latentcomposite", "latentcompositemasked", "ultimatesdupscale"}
             if not known and len(edges) > 1:
-                self.ambiguous = True
-                self.warn("无法确定图像分流节点 " + node_id + " 的实际输入分支")
+                common, _ = _image_dependencies(self.nodes, node_id)
+                common.discard(node_id)
+                samplers = [key for key in common if self.is_sampler(self.nodes[key])]
+                if samplers:
+                    self.warn("图像分流仅恢复所有输入共有的生成阶段")
+                    for key in sorted(samplers):
+                        visit(key)
+                else:
+                    self.ambiguous = True
+                    self.warn("无法确定图像分流节点 " + node_id + " 的实际输入分支")
                 active.remove(node_id)
                 seen.add(node_id)
                 return

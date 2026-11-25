@@ -1,3 +1,5 @@
+import { uiText } from "./anima_node_i18n.js";
+
 // Shared per-file manual words. Automatic Civitai metadata remains a separate source.
 const normalize = name => String(name).trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
 export class TriggerOverrideClient {
@@ -18,11 +20,11 @@ export class TriggerOverrideClient {
   subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   async _request(url, options) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("请求超时，请稍后重试")), 15000);
+    const timer = setTimeout(() => controller.abort(new Error(uiText("请求超时，请稍后重试", "Request timed out. Try again."))), 15000);
     try {
       const response = await this.request(url, {...options, signal: controller.signal});
       const data = await response.json();
-      if (!response.ok || data.error) throw new Error(data.error || `请求失败 (${response.status})`);
+      if (!response.ok || data.error) throw new Error(data.error || uiText(`请求失败 (${response.status})`, `Request failed (${response.status})`));
       return data;
     } finally { clearTimeout(timer); }
   }
@@ -90,7 +92,7 @@ export class TriggerOverrideClient {
       return promise;
     }));
     if (needed.some(name => this.loadedEpochs.get(normalize(name)) !== (this.epochs.get(normalize(name)) || 0))) {
-      throw new Error("自定义触发词响应不完整");
+      throw new Error(uiText("自定义触发词响应不完整", "Incomplete trigger word response"));
     }
   }
   async save(name, words, reset = false) {
@@ -120,22 +122,22 @@ export function openTriggerWordEditor(anchor, name, automaticWords, {onClose} = 
   installStyles();
   const editor = document.createElement("div");
   editor.className = "tk-trigger-editor";
-  editor.setAttribute("role", "dialog"); editor.setAttribute("aria-label", "编辑 LoRA 触发词");
-  const heading = document.createElement("strong"); heading.textContent = "编辑触发词";
+  editor.setAttribute("role", "dialog"); editor.setAttribute("aria-label", uiText("编辑 LoRA 触发词", "Edit LoRA trigger words"));
+  const heading = document.createElement("strong"); heading.textContent = uiText("编辑触发词", "Edit trigger words");
   const filename = document.createElement("div"); filename.className = "tk-trigger-filename"; filename.textContent = name;
-  const hint = document.createElement("p"); hint.textContent = "此 LoRA 在本机的所有节点共用。每行一段；保存空白可停用触发词。";
-  const input = document.createElement("textarea"); input.setAttribute("aria-label", "自定义触发词"); input.maxLength = 20000; input.rows = 5; input.disabled = true;
-  input.placeholder = "例如：character name\n(style:1.2), detailed background";
+  const hint = document.createElement("p"); hint.textContent = uiText("自定义词在本机按文件共用。每行一段，保存空白可停用触发词。", "Custom words are shared for this file. Use one phrase per line. Save an empty field to disable its words.");
+  const input = document.createElement("textarea"); input.setAttribute("aria-label", uiText("自定义触发词", "Custom trigger words")); input.maxLength = 20000; input.rows = 5; input.disabled = true;
+  input.placeholder = "character name\n(style:1.2), detailed background";
   const details = document.createElement("details");
-  const summary = document.createElement("summary"); summary.textContent = "查看自动提取的触发词";
-  const auto = document.createElement("pre"); auto.textContent = "读取中…";
-  const fill = document.createElement("button"); fill.type = "button"; fill.textContent = "填入自动词";
+  const summary = document.createElement("summary"); summary.textContent = uiText("查看自动提取的触发词", "View automatic trigger words");
+  const auto = document.createElement("pre"); auto.textContent = uiText("读取中…", "Loading…");
+  const fill = document.createElement("button"); fill.type = "button"; fill.textContent = uiText("填入自动词", "Use automatic words");
   details.append(summary, auto, fill);
   const status = document.createElement("div"); status.className = "tk-trigger-status"; status.setAttribute("role", "status");
   const actions = document.createElement("div"); actions.className = "tk-trigger-actions";
-  const reset = document.createElement("button"); reset.type = "button"; reset.textContent = "恢复自动";
-  const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "取消";
-  const save = document.createElement("button"); save.type = "button"; save.textContent = "保存"; save.className = "tk-trigger-save";
+  const reset = document.createElement("button"); reset.type = "button"; reset.textContent = uiText("恢复自动", "Restore automatic");
+  const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = uiText("取消", "Cancel");
+  const save = document.createElement("button"); save.type = "button"; save.textContent = uiText("保存", "Save"); save.className = "tk-trigger-save";
   actions.append(reset, cancel, save); editor.append(heading, filename, hint, input, details, status, actions);
   const buttons = [reset, save, fill];
   let closed = false, busy = false, automatic = [], loaded = false;
@@ -160,11 +162,12 @@ export function openTriggerWordEditor(anchor, name, automaticWords, {onClose} = 
   const persist = async restore => {
     if (!loaded || busy) return;
     busy = true; [...buttons, cancel].forEach(button => button.disabled = true); input.disabled = true;
-    status.textContent = "保存中…";
+    status.textContent = uiText("保存中…", "Saving…");
     try {
       await saveTriggerOverride(name, input.value, restore);
       busy = false; close();
     } catch (error) {
+      if (closed) return;
       busy = false; [...buttons, cancel].forEach(button => button.disabled = false); input.disabled = false;
       status.textContent = error.message; input.focus();
     }
@@ -184,21 +187,22 @@ export function openTriggerWordEditor(anchor, name, automaticWords, {onClose} = 
   document.body.appendChild(editor); position(); resizeObserver.observe(editor); cancel.focus();
   window.addEventListener("resize", position); document.addEventListener("scroll", position, true);
   document.addEventListener("pointerdown", outside, true);
-  buttons.forEach(button => button.disabled = true); status.textContent = "读取中…";
+  buttons.forEach(button => button.disabled = true); status.textContent = uiText("读取中…", "Loading…");
   triggerOverrides.load([name], true).then(async () => {
     if (closed) return;
     const entry = triggerOverrides.entry(name);
-    if (!entry?.editable) throw new Error("无法唯一匹配本地 LoRA，请使用完整相对路径及扩展名");
+    if (!entry?.editable) throw new Error(uiText("无法唯一匹配本地 LoRA，请使用完整相对路径及扩展名", "Use the full relative path and extension to identify this LoRA."));
     automatic = entry.automaticWords || [];
     input.value = (entry.hasOverride ? entry.words : automatic).join("\n");
     loaded = true; input.disabled = false; buttons.forEach(button => button.disabled = false);
-    status.textContent = entry.hasOverride ? "当前使用自定义词 · Ctrl+Enter 保存" : "当前使用自动词 · Ctrl+Enter 保存";
-    auto.textContent = automatic.length ? automatic.join("\n") : "自动提取结果为空，可在上方手动填写。";
+    status.textContent = entry.hasOverride ? uiText("当前使用自定义词 · Ctrl+Enter 保存", "Using custom words · Ctrl+Enter to save")
+      : uiText("当前使用自动词 · Ctrl+Enter 保存", "Using automatic words · Ctrl+Enter to save");
+    auto.textContent = automatic.length ? automatic.join("\n") : uiText("自动词为空，可在上方填写。", "No automatic words. You can enter your own above.");
     input.focus(); position();
     // Fetch missing automatic metadata only for the reference, never replace a draft.
     const fetched = await automaticWords();
     if (closed) return;
-    if (Array.isArray(fetched)) { automatic = fetched; auto.textContent = automatic.join("\n") || "自动提取结果为空"; }
+    if (Array.isArray(fetched)) { automatic = fetched; auto.textContent = automatic.join("\n") || uiText("自动词为空", "No automatic words"); }
   }).catch(error => { if (!closed) status.textContent = error.message; });
   return {close};
 }

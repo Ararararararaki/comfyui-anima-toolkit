@@ -51,6 +51,7 @@ import {
   renderStats,
   renderMetadataPanel,
   renderImageCard,
+  outputImageDragTitle,
   STATUS_DEFS,
 } from '../renderers/outputRenderer'
 
@@ -934,12 +935,19 @@ function renderOutputsView() {
   syncSortOrderBtn()
 }
 
-/** 仅同步选中的 CSS 类，不重建整个卡片 DOM（性能优化） */
+/** 同步当前可见卡片的选择和拖出状态，不重建卡片。 */
 function syncSelectionUI() {
   const selectedIds = useOutputStore.getState().selectedIds
-  document.querySelectorAll('.outputs-card, .outputs-list-card').forEach(el => {
-    const id = (el as HTMLElement).dataset.id
-    if (id) el.classList.toggle('selected', selectedIds.has(id))
+  document.querySelectorAll<HTMLElement>('.outputs-card[data-id], .outputs-list-card[data-id]').forEach(card => {
+    const selected = selectedIds.has(card.dataset.id!)
+    card.classList.toggle('selected', selected)
+    const handle = card.querySelector<HTMLElement>('[data-output-drag]')
+    if (handle && handle.draggable !== selected) {
+      handle.draggable = selected
+      handle.title = outputImageDragTitle(selected)
+    }
+    const checkbox = card.querySelector<HTMLInputElement>('.outputs-list-chk')
+    if (checkbox) checkbox.checked = selected
   })
 }
 
@@ -1341,13 +1349,23 @@ function rangeSelectTo(id: string) {
 }
 
 function bindOutputsEvents() {
-  const dragSnapshot = (target: HTMLElement) => { if (target.closest('[data-output-preview-drag]')) return null; const element = target.closest<HTMLElement>('[data-output-drag]'); return element ? imageSnapshot(element.dataset.outputDrag!) : null }
-  document.addEventListener('pointerover', event => {
-    const snapshot = dragSnapshot(event.target as HTMLElement)
+  const dragSnapshot = (target: HTMLElement | null) => {
+    const id = target?.closest<HTMLElement>('[data-output-drag]')?.dataset.outputDrag
+    return id && useOutputStore.getState().selectedIds.has(id) ? imageSnapshot(id) : null
+  }
+  const prepareSelectedDrag = (target: HTMLElement | null, delay = 0) => {
+    const snapshot = dragSnapshot(target)
     if (!snapshot || _dragSession.get(snapshot)) return
     clearTimeout(_dragHover)
-    _dragHover = window.setTimeout(() => { _dragHover = 0; void _dragSession.prepare(snapshot).catch(error => { if (error.name !== 'AbortError') console.warn('[Outputs] 拖出准备失败', error.message) }) }, 450)
-  })
+    const prepare = () => {
+      _dragHover = 0
+      if (!useOutputStore.getState().selectedIds.has(snapshot.file.id)) return
+      void _dragSession.prepare(snapshot).catch(error => { if (error.name !== 'AbortError') console.warn('[Outputs] 拖出准备失败', error.message) })
+    }
+    if (delay) _dragHover = window.setTimeout(prepare, delay)
+    else prepare()
+  }
+  document.addEventListener('pointerover', event => { if (event.target instanceof HTMLElement) prepareSelectedDrag(event.target, 450) })
   document.addEventListener('pointerout', event => { const target = (event.target as HTMLElement).closest<HTMLElement>('[data-output-drag]'); if (target && !target.contains(event.relatedTarget as Node | null)) { clearTimeout(_dragHover); _dragHover = 0 } })
   document.addEventListener('dragstart', event => {
     if ((event.target as HTMLElement).closest('[data-output-preview-drag]')) {
@@ -1358,8 +1376,10 @@ function bindOutputsEvents() {
       catch (error) { event.preventDefault(); showToast((error as Error).message) }
       return
     }
-    const target = event.target as HTMLElement, snapshot = dragSnapshot(target)
-    if (!snapshot || !event.dataTransfer) return
+    const target = event.target as HTMLElement
+    if (!target.closest('[data-output-drag]')) return
+    const snapshot = dragSnapshot(target)
+    if (!snapshot || !event.dataTransfer) { event.preventDefault(); return }
     const copy = _dragSession.get(snapshot)
     if (!copy) { event.preventDefault(); showToast(tr("workspace.preparingExportCopyDragAgainWhenReady")); void _dragSession.prepare(snapshot).then(result => { if (result) showToast(tr("workspace.exportCopyReadyToDrag")) }).catch(error => { if (error.name !== 'AbortError') showToast(tr("workspace.couldNotPrepareDrag", { p0: error.message })) }); return }
     try { writeOutputDragData(event.dataTransfer, copy) }
@@ -1687,6 +1707,7 @@ function bindOutputsEvents() {
         }
         syncSelectionUI()
         updateBatchBar()
+        if (!e.shiftKey && !e.ctrlKey && !e.metaKey) prepareSelectedDrag(card.querySelector('[data-output-drag]'))
       }
       return
     }
@@ -1714,6 +1735,7 @@ function bindOutputsEvents() {
         }
         syncSelectionUI()
         updateBatchBar()
+        if (!e.shiftKey && !e.ctrlKey && !e.metaKey) prepareSelectedDrag(row.querySelector('[data-output-drag]'))
       }
       return
     }

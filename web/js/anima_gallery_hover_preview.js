@@ -1,3 +1,5 @@
+import { uiText } from "./anima_node_i18n.js";
+
 // Shared image + prompt hover surface. One active surface across gallery nodes.
 let activePreview = null;
 
@@ -34,7 +36,7 @@ export function galleryHoverPlacement(card, gallery, desiredWidth, height, vw, v
 }
 
 export class GalleryHoverPreview {
-  constructor({ title, imageUrl, thumbnailUrl, hasDetails, aspectRatio = 1, selected, onClose, onExpand, onSelect }) {
+  constructor({ title, imageUrl, thumbnailUrl, hasDetails, aspectRatio = 1, selected, onClose, onExpand, onSelect, actionSource }) {
     activePreview?.onClose();
     activePreview = this;
     this.onClose = onClose;
@@ -105,7 +107,9 @@ export class GalleryHoverPreview {
     this.details.className = "adg-hover-details";
     this.details.hidden = !hasDetails;
     body.append(media, this.details);
-    this.element.append(header, body);
+    this.element.append(header);
+    if (actionSource) this.mountActions(actionSource);
+    this.element.append(body);
     this.setSelected(selected);
     this.element.addEventListener("wheel", event => event.stopPropagation(), { capture: true });
     this.onKeyDown = event => {
@@ -114,6 +118,47 @@ export class GalleryHoverPreview {
     this.onResize = () => onClose();
     document.addEventListener("keydown", this.onKeyDown, true);
     window.addEventListener("resize", this.onResize);
+  }
+
+  mountActions(source) {
+    this.actions = document.createElement("div");
+    this.actions.className = "adg-hover-actions";
+    this.actions.setAttribute("role", "group");
+    this.actions.setAttribute("aria-label", uiText("图片操作", "Image actions"));
+    this.element.append(this.actions);
+    this.actionButtons = new Map();
+    const sync = () => {
+      const buttons = [...source.querySelectorAll("button")].filter(button => !button.hidden);
+      for (const [original, proxy] of this.actionButtons) {
+        if (!buttons.includes(original)) { proxy.remove(); this.actionButtons.delete(original); }
+      }
+      buttons.forEach((original, index) => {
+        let proxy = this.actionButtons.get(original);
+        if (!proxy) {
+          proxy = document.createElement("button"); proxy.type = "button";
+          proxy.addEventListener("click", event => {
+            event.preventDefault(); event.stopPropagation();
+            if (!original.isConnected || original.disabled || original.hidden) return;
+            original.click();
+          });
+          this.actionButtons.set(original, proxy);
+        }
+        const label = original.textContent.trim();
+        proxy.textContent = label === "☆" ? uiText("收藏", "Favorite") : label === "★" ? uiText("已收藏", "Favorited") : label;
+        proxy.title = original.title;
+        proxy.disabled = original.disabled;
+        proxy.classList.toggle("is-favorited", original.classList.contains("is-favorited"));
+        proxy.classList.toggle("is-matched", original.classList.contains("is-matched"));
+        proxy.setAttribute("aria-label", original.title || proxy.textContent);
+        if (original.classList.contains("adg-fav-action")) proxy.setAttribute("aria-pressed", String(original.classList.contains("is-favorited")));
+        if (this.actions.children[index] !== proxy) this.actions.insertBefore(proxy, this.actions.children[index] || null);
+      });
+      this.actions.hidden = !buttons.length;
+    };
+    sync();
+    this.actionObserver = new MutationObserver(sync);
+    this.actionObserver.observe(source, { subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ["disabled", "hidden", "title", "class", "aria-label", "aria-pressed"] });
   }
 
   position(card, gallery) {
@@ -136,6 +181,8 @@ export class GalleryHoverPreview {
   }
 
   dispose() {
+    this.actionObserver?.disconnect();
+    this.actionButtons?.clear();
     if (activePreview === this) activePreview = null;
     document.removeEventListener("keydown", this.onKeyDown, true);
     window.removeEventListener("resize", this.onResize);

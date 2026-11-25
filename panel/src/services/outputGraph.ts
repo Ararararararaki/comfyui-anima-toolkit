@@ -14,7 +14,33 @@ export interface GraphPromptResult {
 }
 
 const IMAGE_INPUTS = new Set(['images', 'image', 'samples', 'latent', 'latent_image', 'pixels', 'image_a', 'image_b', 'samples_from', 'samples_to', 'input_image', 'image1', 'image2', 'image_1', 'image_2', 'latents'])
+for (let i = 3; i <= 8; i++) { IMAGE_INPUTS.add(`image${i}`); IMAGE_INPUTS.add(`image_${i}`) }
 const TEXT_INPUT = /^(text(?:_[a-z0-9]+)?|prompt(?:_text)?|positive|negative|string(?:_\d+)?|value|content|contents|input_str|opt_text|caption|tags)$/i
+
+/** Common ancestry across every possible image route; never picks a branch. */
+export function imageDependencyNodes(graph: Graph, rootId: string): { nodes: Set<string>; warnings: string[] } {
+  const memo = new Map<string, Set<string>>(), active = new Set<string>(), warnings: string[] = []
+  function visit(id: string): Set<string> {
+    if (active.has(id)) { warnings.push('图像依赖包含循环'); return new Set() }
+    const cached = memo.get(id)
+    if (cached) return cached
+    if (memo.size + active.size >= 4096 || active.size >= 256) { warnings.push('图像依赖超过解析上限'); return new Set() }
+    const node = graph.get(id)
+    if (!node) { warnings.push('图像依赖引用缺失节点'); return new Set() }
+    active.add(id)
+    const edges = Object.entries(node.inputs).flatMap(([key, value]) => {
+      const edge = ref(value)
+      return edge && (IMAGE_INPUTS.has(key) || ['IMAGE', 'LATENT'].includes(node.inputTypes[key])) ? [edge] : []
+    })
+    const branches = edges.map(edge => visit(edge.nodeId))
+    const common = branches.length ? new Set([...branches[0]].filter(key => branches.every(branch => branch.has(key)))) : new Set<string>()
+    if (edges.length > 1) warnings.push(common.size ? '图像分流仅恢复所有输入共有的生成阶段' : '未记录图像分流的实际选择；更早阶段未补猜')
+    active.delete(id)
+    const result = new Set([id, ...common]); memo.set(id, result)
+    return result
+  }
+  return { nodes: visit(rootId), warnings: [...new Set(warnings)].slice(0, 64) }
+}
 const dedup = (values: string[]) => [...new Set(values.map(value => value.trim()).filter(Boolean))]
 const join = (values: string[]) => dedup(values).join(', ')
 
@@ -159,8 +185,15 @@ export function parseGraphPrompt(workflow: unknown, outputNodeId?: string | null
     const edges = Object.entries(node.inputs).filter(([name, value]) => ref(value) && (IMAGE_INPUTS.has(name) || ['IMAGE', 'LATENT'].includes(node.inputTypes[name])))
     const known = isSampler(node) || isImageSaveType(node.type) || new Set(['vaedecode', 'vaedecodetiled', 'vaeencode', 'vaeencodetiled', 'vaeencodeforinpaint', 'latentupscale', 'latentupscaleby', 'imagescale', 'imagescaleby', 'reroute', 'imageblend', 'imagecompositemasked', 'latentcomposite', 'latentcompositemasked', 'ultimatesdupscale']).has(node.type.toLowerCase())
     if (!known && edges.length > 1) {
-      imageAmbiguous = true
-      warn('无法确定图像分流节点的实际输入分支')
+      const common = imageDependencyNodes(graph, node.id).nodes
+      const samplers = [...common].filter(id => id !== node.id).map(id => graph.get(id)!).filter(isSampler)
+      if (samplers.length) {
+        warn('图像分流仅恢复所有输入共有的生成阶段')
+        for (const sampler of samplers.sort((a, b) => a.id.localeCompare(b.id))) visitImage(sampler)
+      } else {
+        imageAmbiguous = true
+        warn('无法确定图像分流节点的实际输入分支')
+      }
       activeImages.delete(node.id)
       visitedImages.add(node.id)
       return

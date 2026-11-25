@@ -17,8 +17,14 @@ export async function fetchDanbooruPage(adapter, request, {
     page: Math.max(1, Number(request.page) || 1),
     limit: Math.max(1, Number(request.limit) || 30),
   };
+  // 收藏范围没就绪时不能拿普通配额错误糊弄用户（G1），也不能静默当成全站搜索。
+  if (snapshot.favoritesOnly === true && !String(snapshot.favoriteQuery || '').trim()) {
+    const error = new Error('「我的收藏」范围未就绪：没取到 D站 账号的收藏标签（未登录或收藏数据没加载）。请确认节点设置里的用户名/API key，再点工具条「刷新」重试。');
+    error.name = 'DanbooruFavoritesNotReady';
+    throw error;
+  }
   let query = snapshot.input;
-  let prepared = prepare(snapshot, query);
+  let prepared = prepareWithFallback(snapshot, query);
   let account = { registered: snapshot.registered, tag_limit: snapshot.tagLimit };
   if (!prepared.query) {
     return { posts: [], query, searchQuery: "", filters: prepared.filters, account, prepared,
@@ -44,7 +50,7 @@ export async function fetchDanbooruPage(adapter, request, {
       }
       const corrected = correctedInput(query, correction);
       if (corrected !== query) {
-        const next = prepare({ ...snapshot, filters: prepared.filters,
+        const next = prepareWithFallback({ ...snapshot, filters: prepared.filters,
           registered: account.registered, tagLimit: account.tag_limit }, corrected);
         checkCancelled(signal);
         const correctedData = await searchPage(adapter, snapshot, next, false, signal);
@@ -75,6 +81,25 @@ export async function fetchDanbooruPage(adapter, request, {
       unavailableCount += 1;
     }
   }
+  // 收藏模式的内容标签在本地过滤：不占 D站 计数标签配额（见 anima_danbooru_query.js）。
+  const localTags = prepared.localTags || [];
+  const localExcludeTags = prepared.localExcludeTags || [];
+  let localExcluded = 0;
+  if (localTags.length || localExcludeTags.length) {
+    const kept = [];
+    for (const post of posts) {
+      checkCancelled(signal);
+      const tagSet = new Set(`${post?.tag_string || ""} ${post?.tag_string_character || ""
+        } ${post?.tag_string_copyright || ""} ${post?.tag_string_artist || ""
+        } ${post?.tag_string_meta || ""}`.split(/\s+/).filter(Boolean));
+      const matched = localTags.every(tag => tagSet.has(tag))
+        && localExcludeTags.every(tag => !tagSet.has(tag));
+      if (matched) kept.push(post);
+      else localExcluded += 1;
+    }
+    posts.length = 0;
+    posts.push(...kept);
+  }
   if (prepared.shufflePage) {
     for (let index = posts.length - 1; index > 0; index -= 1) {
       checkCancelled(signal);
@@ -95,11 +120,18 @@ export async function fetchDanbooruPage(adapter, request, {
     ? `已排除 ${snapshot.excludeTags.map(tag => String(tag).replace(/_/g, " ")).join("、")} ${excludedCount} 张` : "";
   if (snapshot.randomTier) notices.push(`${snapshot.randomTier.label}（${snapshot.randomTier.hint}）`);
   if (prepared.shufflePage) notices.push(`本页随机：已保留全部标签（D站 当前限 ${tagLimit} 个搜索槽，随机排序另占 1 槽）`);
+  if (localTags.length || localExcludeTags.length) {
+    const described = [...localTags, ...localExcludeTags.map(tag => `-${tag}`)].join(" ");
+    notices.push(`收藏内本地筛选「${described}」${localExcluded ? `，本页滤掉 ${localExcluded} 张` : ""}（不占 D站 标签配额）`);
+  }
   const status = `${source}：${posts.length} 张 · 第 ${snapshot.page} 页`
     + (excludeNotice ? `（${excludeNotice}）` : "") + (notices.length ? `（${notices.join("；")}）` : "");
   checkCancelled(signal);
+  // exhausted 只看服务端原始页：本地筛选把整页滤空不等于「已到底」（G2），
+  // 否则调用方会把空页当末页，既不能翻下一页也不会继续滚动加载。
+  const exhausted = rawPosts.length === 0;
   return { posts, query, searchQuery: prepared.query, filters: { ...prepared.filters }, status, account, prepared,
-    rawCount: rawPosts.length, excludedCount, unavailableCount };
+    rawCount: rawPosts.length, excludedCount, unavailableCount, localExcluded, exhausted };
 }
 
 function prepare(snapshot, input) {
@@ -112,10 +144,28 @@ function prepare(snapshot, input) {
   return prepared;
 }
 
+/**
+ * 收藏 + 内容标签超出 D站 计数标签配额时自动降级：
+ * 内容标签不丢、也不整页失败，改为不进 query、由前端按 `tag_string` 本地过滤
+ * （`localContent: true`，见 anima_danbooru_query.js）。其余错误原样抛出。
+ */
+function prepareWithFallback(snapshot, input) {
+  try {
+    return prepare(snapshot, input);
+  } catch (error) {
+    const hasContentTags = normalizeTags(stripFilterOwnedTokens(input)).length > 0;
+    if (error?.name !== "DanbooruQuotaError" || !snapshot.favoritesOnly || !hasContentTags) throw error;
+    return prepare({ ...snapshot, localContent: true }, input);
+  }
+}
+
 async function searchPage(adapter, snapshot, prepared, force, signal) {
   checkCancelled(signal);
+  // 收藏 + 内容标签走本地过滤，命中率天然变低：单页多取一些，免得翻几页全是空白。
+  const localizing = Boolean(prepared.localTags?.length || prepared.localExcludeTags?.length);
+  const limit = localizing ? Math.min(200, Math.max(snapshot.limit, 100)) : snapshot.limit;
   const parameters = new URLSearchParams({ tags: prepared.query, page: String(snapshot.page),
-    limit: String(snapshot.limit), force: force ? "1" : "0" });
+    limit: String(limit), force: force ? "1" : "0" });
   const { data } = await adapter.searchPage("danbooru", parameters, { signal });
   checkCancelled(signal);
   return data;

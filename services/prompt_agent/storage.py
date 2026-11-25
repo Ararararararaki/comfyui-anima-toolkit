@@ -120,8 +120,9 @@ BUILTIN_PRESETS = [
 
 
 class PresetStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, builtins=None):
         self.path = path
+        self.builtins = copy.deepcopy(BUILTIN_PRESETS if builtins is None else builtins)
         self._lock = threading.RLock()
 
     def all(self) -> list[dict]:
@@ -129,7 +130,7 @@ class PresetStore:
             custom = read_json(self.path, [])
             if not isinstance(custom, list) or len(custom) > 100:
                 raise AgentError("预设文件无效")
-            return copy.deepcopy(BUILTIN_PRESETS) + custom
+            return copy.deepcopy(self.builtins) + custom
 
     def get(self, preset_id: str) -> dict:
         for item in self.all():
@@ -142,14 +143,14 @@ class PresetStore:
         item = {"id": identifier(update.get("id") or uuid.uuid4().hex),
                 "name": update.get("name", ""), "mode": update.get("mode", "append"),
                 "instructions": update.get("instructions", "")}
-        if item["id"] in {p["id"] for p in BUILTIN_PRESETS}:
+        if item["id"] in {p["id"] for p in self.builtins}:
             raise AgentError("内置预设请另存为自定义预设")
         if not isinstance(item["name"], str) or not item["name"].strip() or len(item["name"]) > 120:
             raise AgentError("预设名称不能为空或过长")
         if item["mode"] not in ("append", "replace") or not isinstance(item["instructions"], str) or len(item["instructions"]) > 64000:
             raise AgentError("预设规则无效")
         with self._lock:
-            custom = [p for p in self.all()[len(BUILTIN_PRESETS):] if p["id"] != item["id"]]
+            custom = [p for p in self.all()[len(self.builtins):] if p["id"] != item["id"]]
             if len(custom) >= 100:
                 raise AgentError("最多保存 100 个自定义预设")
             write_json(self.path, custom + [item])
@@ -157,7 +158,7 @@ class PresetStore:
 
     def delete(self, preset_id: str) -> None:
         identifier(preset_id)
-        if preset_id in {p["id"] for p in BUILTIN_PRESETS}:
+        if preset_id in {p["id"] for p in self.builtins}:
             raise AgentError("不能删除内置预设")
         with self._lock:
-            write_json(self.path, [p for p in self.all()[len(BUILTIN_PRESETS):] if p["id"] != preset_id])
+            write_json(self.path, [p for p in self.all()[len(self.builtins):] if p["id"] != preset_id])

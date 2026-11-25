@@ -30,13 +30,15 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
   // 每个画廊节点各存一份（key = 前缀 + 节点 id）。别的节点里的归类从来没被迁移过
   // ⇒ 用户更新后会看到"我分类里的图片少了好几张"（2026-09-20 实报）。
   const OTHERS_MIGRATED_KEY = `${STORAGE_KEY_PREFIX}categories_migrated_others`;
-  // ⚠️ 卡片上的「★ 收藏」功能已于 2026-09-21 移除（用户裁决：与分类功能重合且无使用入口）。
-  //    实测它当时**只有装饰作用**：全文件没有任何地方读 favorites 做筛选/排序，
-  //    入库时的 `isFavorite: false` 是硬编码常量、与这个按钮无关，唯一效果是卡片描边变黄。
-  //    旧数据（localStorage 的 anima_danbooru_gallery_favorites_v1）留着不清理，无害。
+  // ⚠️ 卡片上的「★ 收藏」按钮在 2026-09-21 曾因"只有装饰作用"被移除；2026-09-28 起改为
+  //    **写回 D站 账号收藏**（Basic Auth，凭据 data/danbooru_account.json）后重新加回，
+  //    现在它与「我的收藏」视图、总数徽标是同一条真实链路 —— 别再按旧注释把它当装饰删掉。
+  //    旧 localStorage 键 anima_danbooru_gallery_favorites_v1 是本地假收藏时代的遗留，不再读写。
   // 搜索历史：**每节点一份**（前缀 + nodeId，与 settings 一致），值形如
   //   { "danbooru": ["1girl solo", …], "civitai": […], "pixiv": […] }
   const SEARCH_HISTORY_KEY_PREFIX = "anima_danbooru_gallery_search_history_v1_";
+  /** 单次收藏写请求的超时（毫秒）：没有它，后端卡住时 favoriteBusy 会永久占位 ⇒ 这张图再也点不动。 */
+  const FAVORITE_WRITE_TIMEOUT_MS = 15000;
   /** 每个图源各留最近多少条。12 条 ≈ 一屏可见，且 localStorage 占用可忽略（一条平均 ~20 字符）。 */
   const SEARCH_HISTORY_LIMIT = 12;
   /** 单条查询串的存储上限 —— 防手改 localStorage 塞进超长串把浮层撑爆（条数上限管不到单条长度） */
@@ -829,6 +831,14 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       this.favoriteTotal = 0;
       this.favoriteBusy = new Set();
       this.favoriteButton = null;
+      // favoriteError = 上一次拉取收藏状态**失败**的原因（跟"未登录"分开：网络挂了不能骂用户没填凭据）；
+      // favoriteEpoch = 拉取代次（切源/连点重拉时丢掉过期响应）；
+      // favoriteHiddenKeys = 本次收藏视图里被就地取消收藏的卡（重渲染时不能把它们复活）。
+      this.favoriteError = null;
+      this.favoriteEpoch = 0;
+      this.favoriteViewBusy = false;
+      this.favoriteHiddenKeys = new Set();
+      this._favoriteResyncTimer = null;
       // 记录多选卡片的实际点击顺序；不能用 DOM 顺序代替，因为翻页/筛选后的显示顺序可能不同。
       this.selectionOrder = [];
       this.dialogId = `anima-danbooru-dialog-${node.id}`;
@@ -2383,7 +2393,11 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
           //    不清回来就会拿同一个**已知取空**的游标再打一次上游接口（有硬闸兜底不会死循环，
           //    但纯属白打一轮）。列数变化不是新结果集，这三项都该原样保留。
           const keepExhausted = this.fillMoreExhausted;
-          this.search({ resetPage: true });
+          // 列数变化 ⇒「重取**这一页**」重排（原行为），不是新结果集。
+          // 2026-10-19：resetPage 以前在 browse 里是死选项（写 true 也没人管），现在它真会把浏览
+          // 位置归零 —— 若这里写 true，拖一下节点宽度就把用户从第 5 页踢回第 1 页。
+          // 所以这里显式写 false：语义就是"重取当前页"，别再让参数名骗人。
+          this.search({ resetPage: false });
           this.autoFillRounds = keepRounds;
           this._autoFillTarget = keepTarget;
           this.fillMoreExhausted = keepExhausted;
@@ -2933,27 +2947,46 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
      * 非 D站 图源不请求：其它源没有"我的 D站 收藏"这个概念。
      */
     async refreshFavorites() {
+      // 代次：切源 / 连点重拉时，早先发出的响应必须作废 —— 否则「D站 → P站 → D站」会拿到
+      // 中间那次 D站 响应的 ids，往 P站 的卡片上画 ★（换源竞态）。
+      const epoch = (this.favoriteEpoch = (Number(this.favoriteEpoch) || 0) + 1);
+      const stale = () => this.disposed === true || epoch !== this.favoriteEpoch || !this.isDanbooruSource();
       if (!this.isDanbooruSource()) {
         // 切到非 D站 图源时必须**清空**：别的源的 post id 不是 D站 的 post id，
         // 留着旧集合会让卡片显示错误的 ★（换源是本方法唯一的清理时机）。
         this.favoriteIds = new Set();
         this.favoriteMeta = null;
         this.favoriteTotal = 0;
+        this.favoriteError = null;
+        this.favoriteHiddenKeys = new Set();
         this.settings.favoritesOnly = false;   // 收藏模式是 D站 专属，换源即退出
         this.syncFavoriteStatus();
         return null;
       }
       try {
         const response = await fetch("/anima/danbooru/favorites?limit=200");
-        if (!response.ok) return null;
+        if (stale()) return null;
+        if (!response.ok) {
+          // 「取不到」和「没登录」是两件事：网络/后端报错时必须说人话，不能怪用户没填凭据。
+          this.favoriteError = {
+            kind: response.status === 401 || response.status === 403 ? "auth" : "http",
+            status: response.status,
+          };
+          this.syncFavoriteStatus();
+          return null;
+        }
         const data = await response.json();
-        if (this.disposed) return null;
+        if (stale()) return null;
         this.favoriteMeta = data && typeof data === "object" ? data : null;
         this.favoriteIds = new Set((this.favoriteMeta?.ids || []).map((id) => String(id)));
         this.favoriteTotal = Number(this.favoriteMeta?.total) || this.favoriteIds.size;
+        this.favoriteError = null;
         this.syncFavoriteStatus();
         return this.favoriteMeta;
       } catch {
+        if (stale()) return null;
+        this.favoriteError = { kind: "network" };
+        this.syncFavoriteStatus();
         return null;
       }
     }
@@ -2965,19 +2998,35 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       const meta = this.favoriteMeta;
       if (!meta?.logged_in) {
         button.textContent = uiText("☆ 我的收藏", "☆ My favorites");
-        button.title = uiText("未登录 D站：在节点设置里填用户名与 API key 后可用", "Sign in to Danbooru with your username and API key in node settings");
         button.classList.remove("is-favorited");
+        // 三种「用不了」分开说，并各自给可操作出路（旧版一律说"先在节点设置里填"，
+        // 于是后端 500 / 断网也会被误报成"未登录"，用户被告知了错的动作）。
+        const failure = this.favoriteError;
+        button.title = failure?.kind === "network"
+          ? uiText("取不到 D站 收藏状态：网络或后端没有响应。点工具条「刷新」重试；此刻收藏数量未知，不是 0 张", "Cannot read Danbooru favorites: the network or backend did not respond. Click Refresh in the toolbar to retry; the favorite count is unknown, not zero")
+          : (failure?.kind === "http" || failure?.kind === "auth")
+            ? uiText(`D站 收藏接口返回 ${failure.status}：多半是账号凭据失效。检查节点设置里的用户名/API key（或 data/danbooru_account.json），再点工具条「刷新」`, `The Danbooru favorites endpoint returned ${failure.status}: the credentials are probably stale. Check the username/API key in node settings (or data/danbooru_account.json), then click Refresh in the toolbar`)
+            : uiText("未登录 D站：在节点设置里填用户名与 API key（或检查 data/danbooru_account.json）后点工具条「刷新」", "Sign in to Danbooru: fill the username and API key in node settings (or check data/danbooru_account.json), then click Refresh in the toolbar");
         return;
       }
-      const used = Number(meta.favorite_count) || 0;
-      const cap = Number(meta.favorite_limit) || 0;
-      const remaining = cap > 0 ? uiText(`（还可收藏 ${Math.max(0, cap - used)} 张）`, ` (${Math.max(0, cap - used)} favorites remaining)`) : "";
+      const used = Math.max(0, Number(meta.favorite_count) || 0);
+      const cap = Math.max(0, Number(meta.favorite_limit) || 0);
+      // cap=0 是「账号没给上限」（普通会员/接口没返回），旧实现会拼出「还可收藏 0 张」这类乱码般的话。
+      const remaining = cap > 0
+        ? (used >= cap
+          ? uiText(`（收藏已满 ${used}/${cap}，先取消旧的再收藏）`, ` (favorites full ${used}/${cap}; remove some first)`)
+          : uiText(`（还可收藏 ${cap - used} 张）`, ` (${cap - used} favorites remaining)`))
+        : (used > 0 ? uiText(`（已收藏 ${used} 张；账号未返回收藏上限）`, ` (${used} favorites; the account returned no favorite limit)`) : "");
+      // partial=true ⇒ ids 只是最近 200 条：更早收藏的卡片会显示 ☆，必须说清楚，不能装作全同步了。
+      const synced = meta.partial === true
+        ? uiText(`；★ 只同步了最近 ${this.favoriteIds.size} 张，更早的收藏在这页显示 ☆（点一下仍会写回账号）`, `; ★ synced only the latest ${this.favoriteIds.size} favorites, older ones show ☆ here (clicking still writes to the account)`)
+        : "";
       // 按钮是**开关**：高亮 = 当前正在看收藏（2026-09-28 改为独立模式，不再写搜索框）
       const active = this.settings.favoritesOnly === true;
       button.textContent = uiText(`${active ? "★" : "☆"} 我的收藏${this.favoriteTotal ? ` ${this.favoriteTotal}` : ""}`, `${active ? "★" : "☆"} My favorites${this.favoriteTotal ? ` ${this.favoriteTotal}` : ""}`);
       button.title = active
-        ? uiText(`正在看「我的收藏」（点一下退出）；搜索框里的筛选词会一起生效`, `Showing My favorites (click to exit); search filters also apply`)
-        : uiText(`只看 D站 账号「${meta.username}」的收藏${remaining}（不影响搜索框里的筛选词）`, `Show favorites of Danbooru account ${meta.username}${remaining} (search filters still apply)`);
+        ? uiText(`正在看「我的收藏」（点一下退出）；搜索框里的筛选词会一起生效${synced}`, `Showing My favorites (click to exit); search filters also apply${synced}`)
+        : uiText(`只看 D站 账号「${meta.username}」的收藏${remaining}（不影响搜索框里的筛选词）${synced}`, `Show favorites of Danbooru account ${meta.username}${remaining} (search filters still apply)${synced}`);
       button.classList.toggle("is-favorited", active);
     }
 
@@ -2991,27 +3040,71 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
      * 现在改成**独立模式开关**：搜索框保持用户输入不动，`ordfav:` 在发请求时由 `search()` 自动拼上；
      * 计数集合里按"占 1 槽"如实登记（D站 服务端确实算它一个槽）⇒ 超限时给提示，而不是静默失败。
      */
-    openMyFavorites() {
+    async openMyFavorites() {
+      // 连点保护：进入/退出中间有 await（收藏没就绪时要重拉），双击会连着切两次 = 白点。
+      if (this.favoriteViewBusy) return;
       const meta = this.favoriteMeta;
       if (!this.settings.favoritesOnly && !meta?.logged_in) {
-        this.setStatus(uiText("未登录 D站 账号：先在节点设置里填用户名与 API key 才能看收藏", "Enter your Danbooru username and API key in node settings to view favorites"), "error");
+        this.setStatus(
+          this.favoriteError?.kind === "network"
+            ? uiText("进不了「我的收藏」：取不到收藏状态（网络或后端没响应）。先点下面「重试读取收藏」", "Cannot open My favorites: the favorites state could not be read (network or backend down). Click Retry below")
+            : this.favoriteError?.kind === "http" || this.favoriteError?.kind === "auth"
+              ? uiText(`进不了「我的收藏」：D站 收藏接口返回 ${this.favoriteError.status}（凭据多半失效）。检查节点设置里的用户名/API key 后点下面「重试读取收藏」`, `Cannot open My favorites: the Danbooru favorites endpoint returned ${this.favoriteError.status} (credentials probably stale). Check the username/API key in node settings, then click Retry below`)
+              : uiText("进不了「我的收藏」：D站 账号未登录。在节点设置里填用户名与 API key（或检查 data/danbooru_account.json），再点下面「重试读取收藏」", "Cannot open My favorites: no Danbooru account is signed in. Fill the username and API key in node settings (or check data/danbooru_account.json), then click Retry below"),
+          "error",
+          { label: uiText("重试读取收藏", "Retry reading favorites"), onClick: () => void this.retryOpenFavorites() },
+        );
         return;
       }
-      if (!String(meta?.query_tag || "")) return;
-      this.settings.favoritesOnly = !this.settings.favoritesOnly;
-      this.saveSettings();
-      this.syncFavoriteStatus();
-      this.setStatus(this.settings.favoritesOnly
-        ? uiText(`★ 已进入「我的收藏」（D站 共 ${this.favoriteTotal} 张；搜索框里的筛选词会一起生效）`, `★ Showing My favorites (${this.favoriteTotal} on Danbooru; search filters also apply)`)
-        : uiText("已退出「我的收藏」，回到普通搜索", "Exited My favorites; normal search restored"));
-      void this.search({ resetPage: true });
+      if (!String(meta?.query_tag || "")) {
+        // 收藏范围没就绪时不能静默 return：用户只会看到「点了没反应」（G4）。
+        this.setStatus(uiText("收藏范围未就绪：没取到账号的收藏标签，正在重新获取…", "Favorite scope is not ready: fetching the account favorite tag again…"), "warning");
+        const refreshed = await this.refreshFavorites().catch(() => null);
+        if (!String(refreshed?.query_tag || this.favoriteMeta?.query_tag || ""))
+          this.setStatus(uiText(refreshed
+            ? "收藏范围未就绪：D站 收藏数据里缺 query_tag。请点工具条「刷新」后重试。"
+            : "收藏范围未就绪：D站 收藏数据没取到（请求失败）。请确认节点设置里的用户名/API key，再点「刷新」重试。",
+            refreshed ? "Favorite scope is not ready: the favorites response has no query_tag. Refresh the toolbar and retry." : "Favorite scope is not ready: the favorites request failed. Check the username/API key in node settings, refresh, then retry."), "error",
+            { label: uiText("重试读取收藏", "Retry reading favorites"), onClick: () => void this.retryOpenFavorites() });
+        if (!String(refreshed?.query_tag || this.favoriteMeta?.query_tag || "")) return;
+      }
+      if (this.favoriteViewBusy) return;
+      this.favoriteViewBusy = true;
+      try {
+        this.settings.favoritesOnly = !this.settings.favoritesOnly;
+        // 换范围（进/出）时清掉「本视图里刚取消收藏」的隐藏表：退出再进来必须看到账号真实状态。
+        this.favoriteHiddenKeys = new Set();
+        this.saveSettings();
+        this.syncFavoriteStatus();
+        this.setStatus(this.settings.favoritesOnly
+          ? uiText(`★ 已进入「我的收藏」（D站 共 ${this.favoriteTotal} 张；搜索框里的筛选词会一起生效）`, `★ Showing My favorites (${this.favoriteTotal} on Danbooru; search filters also apply)`)
+          : uiText("已退出「我的收藏」，回到普通搜索", "Exited My favorites; normal search restored"));
+      } finally {
+        // busy 只保护"切换状态"这一段同步代码，**不跨越搜索 await**：
+        // 搜索慢/挂住时按钮必须还能再点（否则「我的收藏」永久点不动，只能刷新页面）。
+        this.favoriteViewBusy = false;
+      }
+      // force=true 是必须的：browse 的 search 只在 force 时才忽略 localStorage 里的浏览记录，
+      // 否则「进入收藏模式」会恢复成上一次的页码（实测停在「第 4 页」）。
+      await this.search({ resetPage: true, force: true }).catch(() => null);
     }
 
     /** 收藏 / 取消收藏一张图（**写回 D站 账号**）。button 用来就地改图标，不重绘整页。 */
     async toggleFavorite(post, button = null) {
       const meta = this.favoriteMeta;
       if (!meta?.logged_in) {
-        this.setStatus(uiText("未登录 D站 账号：先在节点设置里填用户名与 API key 后再收藏", "Enter your Danbooru username and API key in node settings to save favorites"), "error");
+        // 未登录 / 凭据失效 / 网络挂 要分清：旧版一律说"先在节点设置里填"，
+        // 断网时用户会去改根本没问题的凭据，改完还是不能用。
+        const failure = this.favoriteError;
+        this.setStatus(
+          failure?.kind === "network"
+            ? uiText("收藏失败：取不到 D站 收藏状态（网络或后端没响应）。点「重试」重新读取，别改凭据", "Favorite failed: the favorites state could not be read (network or backend down). Click Retry; do not edit credentials")
+            : failure?.kind === "http" || failure?.kind === "auth"
+              ? uiText(`收藏失败：D站 收藏接口返回 ${failure.status}（凭据多半失效）。检查节点设置里的用户名/API key 后点「重试」`, `Favorite failed: the Danbooru favorites endpoint returned ${failure.status} (credentials probably stale). Check the username/API key in node settings, then click Retry`)
+              : uiText("收藏失败：D站 账号未登录。在节点设置里填用户名与 API key（或检查 data/danbooru_account.json），再点「重试」", "Favorite failed: no Danbooru account is signed in. Fill the username and API key in node settings (or check data/danbooru_account.json), then click Retry"),
+          "error",
+          { label: uiText("重试", "Retry"), onClick: () => void this.retryOpenFavorites() },
+        );
         return;
       }
       const postId = String(post?.id ?? "");
@@ -3019,13 +3112,18 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       if (!postId || !Number.isFinite(numericId)) return;
       if (this.favoriteBusy.has(postId)) return;   // 连点保护：写操作不能并发两次
       const wasFavorited = this.favoriteIds.has(postId);
+      const postKey = this.postKeyOf(post);
       this.favoriteBusy.add(postId);
       if (button) { button.disabled = true; button.textContent = "…"; }
+      // 超时：后端卡死时 fetch 可以挂很久，favoriteBusy 里这张图就一直占着 ⇒ 按钮永远"…"点不动。
+      const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), FAVORITE_WRITE_TIMEOUT_MS) : 0;
       try {
         const response = await fetch("/anima/danbooru/favorite", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ post_id: numericId, action: wasFavorited ? "remove" : "add" }),
+          signal: controller?.signal,
         });
         let data = {};
         try {
@@ -3038,22 +3136,96 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
           if (button) this.paintFavoriteButton(button, postId);
           return;
         }
-        if (data.favorite) this.favoriteIds.add(postId);
+        // 状态以**后端返回**为准；它没给布尔值时才按"请求前的相反状态"推断（幂等请求也是这个语义）。
+        const nowFavorite = typeof data.favorite === "boolean" ? data.favorite : !wasFavorited;
+        if (nowFavorite) this.favoriteIds.add(postId);
         else this.favoriteIds.delete(postId);
-        // 只有真的发生了变化才动总数（幂等返回不算）
-        if (Boolean(data.favorite) !== wasFavorited) {
-          this.favoriteTotal = Math.max(this.favoriteIds.size, this.favoriteTotal + (data.favorite ? 1 : -1));
+        const changed = nowFavorite !== wasFavorited;
+        if (changed) {
+          // partial=true 时 ids 只是最近 200 条，favoriteTotal 是全站真值 ⇒ 本地 ±1 会算错，
+          // 改为拉一次权威数据（防抖，连点也只发一次）。
+          if (this.favoriteMeta?.partial === true) this.syncFavoritesAfterWrite();
+          else this.favoriteTotal = Math.max(0, this.favoriteTotal + (nowFavorite ? 1 : -1));
         }
         if (button) this.paintFavoriteButton(button, postId);
         this.syncFavoriteStatus();
-        this.setStatus(data.favorite ? uiText(`已收藏到 D站 账号（#${postId}）`, `Added to Danbooru favorites (#${postId})`) : uiText(`已从 D站 收藏移除（#${postId}）`, `Removed from Danbooru favorites (#${postId})`), "success");
+        // 在「我的收藏」里取消收藏：卡片必须立刻消失。否则屏幕上留下一张 ☆ 卡（视图说"只看收藏"），
+        // 用户以为没生效，再点一下又变成"重新收藏"，语义来回打架。
+        if (!nowFavorite && this.settings.favoritesOnly === true) this.dropFavoriteCard(post, postKey);
+        // 非 partial 也补一次静默重同步：别的标签页/网页端可能刚改过，让计数与后端最终一致。
+        else if (changed) this.syncFavoritesAfterWrite();
+        this.setStatus(nowFavorite ? uiText(`已收藏到 D站 账号（#${postId}）`, `Added to Danbooru favorites (#${postId})`) : uiText(`已从 D站 收藏移除（#${postId}）`, `Removed from Danbooru favorites (#${postId})`), "success");
       } catch (error) {
-        this.setStatus(uiText(`收藏失败：${error?.message || "网络错误"}`, `Favorite failed: ${error?.message || "Network error"}`), "error");
+        const aborted = error?.name === "AbortError";
+        this.setStatus(
+          aborted
+            ? uiText(`收藏写入超时（${Math.round(FAVORITE_WRITE_TIMEOUT_MS / 1000)} 秒没有响应）：图片的收藏状态没变，可以重试`, `Favorite write timed out after ${Math.round(FAVORITE_WRITE_TIMEOUT_MS / 1000)}s: the favorite state did not change, please retry`)
+            : uiText(`收藏失败：${error?.message || "网络错误"}`, `Favorite failed: ${error?.message || "Network error"}`),
+          "error",
+        );
         if (button) this.paintFavoriteButton(button, postId);
       } finally {
+        if (timer) clearTimeout(timer);
         this.favoriteBusy.delete(postId);
-        if (button) button.disabled = false;
+        if (button) {
+          button.disabled = false;
+          // 兜底：异常发生在 paintFavoriteButton 之前时，别把按钮永远留在「…」
+          if (!button.textContent || button.textContent === "…") this.paintFavoriteButton(button, postId);
+        }
       }
+    }
+
+    /**
+     * 收藏视图里取消收藏后，把这张卡从 DOM 里摘掉（不重绘整页：重绘会丢滚动位置和已加载的图）。
+     * 同时记账到 favoriteHiddenKeys，保证任何一次重渲染都不会把它画回来。
+     */
+    dropFavoriteCard(post, postKey = null) {
+      const key = postKey || this.postKeyOf(post);
+      if (key) this.favoriteHiddenKeys.add(key);
+      const grid = this.grid;
+      if (!grid) return;
+      let removed = 0;
+      for (const card of Array.from(grid.querySelectorAll(".adg-card"))) {
+        if ((card.dataset.postKey || "") !== key) continue;
+        card.remove();
+        removed += 1;
+      }
+      if (!removed) return;
+      this.renderedPostCount = Math.max(0, (Number(this.renderedPostCount) || 0) - removed);
+      this._layoutPosts = (this._layoutPosts || []).filter((item) => this.postKeyOf(item) !== key);
+      // 批次条要跟着变：「已选 N 张」/「共 N 张」否则还显示着已经不在屏幕上的那张。
+      this.updateGalleryBatchControls?.();
+      if (!this.renderedPostCount) {
+        this.setStatus(uiText("这张已从收藏移除；当前收藏视图里没有更多卡片了。点工具条「刷新」可重新拉取列表", "Removed from favorites; no cards left in this view. Click Refresh in the toolbar to reload"), "warning");
+      }
+    }
+
+    /** 写成功后**防抖**拉一次权威收藏数据（连点 5 张只发 1 次请求；不阻塞按钮）。 */
+    syncFavoritesAfterWrite() {
+      if (this._favoriteResyncTimer) clearTimeout(this._favoriteResyncTimer);
+      this._favoriteResyncTimer = setTimeout(() => {
+        this._favoriteResyncTimer = null;
+        if (this.disposed || !this.isDanbooruSource()) return;
+        void this.refreshFavorites().catch(() => null);
+      }, 400);
+    }
+
+    /** 状态条上「重试」按钮：重新读一次收藏状态，成功后直接把收藏视图打开/关掉。 */
+    async retryOpenFavorites() {
+      // 用自己的重入标志：不能复用 favoriteViewBusy —— openMyFavorites 开头就查它，
+      // 复用会让"重试"永远被自己挡在门外（点了没反应）。
+      if (this._favoriteRetrying) return;
+      this._favoriteRetrying = true;
+      let ok = false;
+      try {
+        this.setStatus(uiText("正在重新读取 D站 收藏状态…", "Reading Danbooru favorites again…"));
+        const meta = await this.refreshFavorites().catch(() => null);
+        ok = Boolean(meta?.logged_in);
+      } finally {
+        this._favoriteRetrying = false;
+      }
+      // 失败原因已由 refreshFavorites → syncFavoriteStatus 写进状态条与按钮提示。
+      if (ok) await this.openMyFavorites();
     }
 
     /** 按当前集合画 ★ / ☆（只在写成功后调用 —— 不做乐观更新，避免"看着成功其实没写进去"） */
@@ -3502,10 +3674,33 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
         .map((entry) => entry.item);
     }
 
-    setStatus(message, tone = "") {
+    /**
+     * 状态条。tone: "" | "warning" | "error" | "success"。
+     * action（2026-10-19）：{label, onClick} —— 给"说了原因还得给出路"的失败态挂一个可点按钮
+     * （例如「重试读取收藏」「清空筛选看全部收藏」）。旧签名 setStatus(msg, tone) 完全兼容。
+     */
+    setStatus(message, tone = "", action = null) {
       if (!this.status) return;
       this.status.textContent = message;
       this.status.dataset.tone = tone;
+      // 每次重建：旧按钮点过一次就失效，留着会让人以为还能点（也避免 stale 闭包）。
+      const previous = this.status.querySelector?.(".adg-status-action");
+      if (previous) previous.remove();
+      this.statusAction = null;
+      if (!action || !action.label || typeof action.onClick !== "function") return;
+      const node = document.createElement("button");
+      node.type = "button";
+      node.className = "adg-status-action";
+      node.textContent = action.label;
+      node.title = action.label;
+      node.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        node.disabled = true;   // 后端慢时用户会连点，点一次就够
+        void Promise.resolve(action.onClick()).catch(() => null);
+      });
+      this.status.append(" ", node);
+      this.statusAction = node;
     }
 
     hideSuggestions() {
@@ -5407,6 +5602,9 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       const rendered = [];
       for (const post of posts) {
         if (this.settings.activeCategory && this.settings.postCategories[this.postKeyOf(post)] !== this.settings.activeCategory) continue;
+        // 在「我的收藏」里刚取消收藏的卡：本次视图内不能复活（否则用户取消完，
+        // 随便一次重绘/补图就把它画回来，看着像"取消没生效"）。换范围时该表被清空。
+        if (this.favoriteHiddenKeys.size && this.favoriteHiddenKeys.has(this.postKeyOf(post))) continue;
         if (!this.postImageUrl(post)) continue;
         rendered.push(post);
       }
@@ -5600,6 +5798,21 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
           return button;
         };
         addAction(uiText("预览", "Preview"), uiText("预览图片", "Preview image"), () => this.openImagePreview(post));
+        if (!isVid) {
+          const quick = addAction(uiText("快速反推", "Quick caption"), uiText("在 Prompt Agent 中提取内容或换人物", "Extract content or replace characters in Prompt Agent"), () => void this.openPromptAgentForPost(post));
+          card.addEventListener("contextmenu", event => {
+            const ContextMenu = globalThis.LiteGraph?.ContextMenu;
+            if (!ContextMenu) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this.hidePromptTooltip({ dismissed: true });
+            const menu = new ContextMenu([
+              { content: uiText("放大查看", "View full image"), callback: () => this.openImagePreview(post) },
+              { content: quick.textContent, callback: () => quick.click() },
+            ], { event });
+            menu.root?.style.setProperty("z-index", "100020", "important");
+          });
+        }
         // ★ 收藏（2026-09-27，Issue #3）：**真写 D站 账号**（POST /favorites），不再是本地描边。
         //   只有 D站 图源才给这个按钮 —— 别的源的 post id 不是 D站 的 post id，收藏没有意义。
         //   已收藏态来自 this.favoriteIds（启动与换源时由 refreshFavorites() 填充）。
@@ -6561,6 +6774,7 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       if (hoverImageUrl) {
         const thumbnail = card.querySelector(".adg-card-select img");
         this.hoverPreview = new GalleryHoverPreview({
+          actionSource: card.querySelector(".adg-card-actions"),
           title: `${this.sourceLabel(card.dataset.source || DANBOORU_SOURCE_ID)} #${card.dataset.postId}${card.dataset.video === "1" ? uiText(" · 视频封面", " · Video cover") : ""}`,
           imageUrl: hoverImageUrl,
           thumbnailUrl: thumbnail?.currentSrc || thumbnail?.src || "",
@@ -6940,7 +7154,64 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
         || /\.(mp4|webm|m4v|mov|mkv)$/i.test(post.file_url || post.large_file_url || "");
     }
 
+    async openPromptAgentForPost(post) {
+      if (this.disposed || this.promptTransfer || this.isVideoPost(post)) return;
+      const gallery = this.node, graph = gallery?.graph;
+      const activeGraph = app.canvas?.graph;
+      if (!graph?.getNodeById) return;
+      const source = this.postSourceId(post);
+      const imageUrl = galleryHoverImageUrl(post, source, post.preview_file_url || post.preview_url);
+      if (!imageUrl) return;
+      const current = () => !this.disposed && app.canvas?.graph === activeGraph && graph.getNodeById(gallery.id) === gallery;
+      const controller = this.promptTransfer = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 30000);
+      this.hidePromptTooltip({ dismissed: true });
+      this.setStatus(uiText("正在把参考图送入 Prompt Agent…", "Sending reference image to Prompt Agent…"));
+      let created;
+      try {
+        const response = await fetch(this.imageProxyUrl(imageUrl, "", source), { signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = await response.blob();
+        clearTimeout(deadline);
+        const extensions = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/bmp": "bmp" };
+        const ext = extensions[blob.type];
+        if (!ext || !blob.size) throw new Error(uiText("该图源没有返回可读取的图片，请换一张图重试。", "The source returned no readable image. Try another image."));
+        if (!current()) return;
+        let agent = graph.getNodeById(gallery.properties?.tkReferenceAgent);
+        if (agent?._tkPromptAgentUI?.busy) throw new Error(uiText("关联的 Prompt Agent 正在运行，请稍后再试。", "The linked Prompt Agent is busy. Try again after it finishes."));
+        if (!agent?._tkPromptAgentUI) {
+          agent = globalThis.LiteGraph?.createNode?.("TkPromptAgent");
+          if (!agent?._tkPromptAgentUI) throw new Error(uiText("Prompt Agent 尚未就绪，请刷新 ComfyUI 页面。", "Prompt Agent is unavailable. Refresh ComfyUI."));
+          agent.pos = [gallery.pos[0] + gallery.size[0] + 48, gallery.pos[1]];
+          graph.add(agent);
+          created = agent;
+        }
+        const name = `${source}-${post.id || "reference"}`.replace(/[^a-z0-9._-]/gi, "-");
+        const ui = agent._tkPromptAgentUI;
+        const uploaded = await ui.useGalleryReference(new File([blob], `${name}.${ext}`, { type: blob.type }),
+          () => current() && graph.getNodeById(agent.id) === agent);
+        if (!uploaded) throw new Error(ui.dom.status?.textContent || uiText("参考图未载入。", "The reference image was not loaded."));
+        if (!current()) return;
+        gallery.properties = { ...gallery.properties, tkReferenceAgent: agent.id };
+        this.removeDialog();
+        if (galleryWorkspace.ui === this) galleryWorkspace.close();
+        if (app.canvas?.graph === graph) {
+          app.canvas.selectNode?.(agent);
+          app.canvas.centerOnNode?.(agent);
+        }
+        graph.setDirtyCanvas?.(true, true);
+        this.setStatus(uiText("参考图已载入 Prompt Agent。", "Reference image loaded in Prompt Agent."));
+      } catch (error) {
+        if (current()) this.setStatus(uiText(`取参考图失败：${error.name === "AbortError" ? "取图超时" : error.message}`, `Reference transfer failed: ${error.name === "AbortError" ? "Image request timed out" : error.message}`), "error");
+        if (created && graph.getNodeById(created.id) === created && !created._tkPromptAgentUI.value("interrogation_image")) graph.remove(created);
+      } finally {
+        clearTimeout(deadline);
+        if (this.promptTransfer === controller) this.promptTransfer = null;
+      }
+    }
+
     openImagePreview(post) {
+      this.hidePromptTooltip({ dismissed: true });
       const isVid = this.isVideoPost(post);
       const sourceId = this.postSourceId(post);
       // 视频帖没有可显示的"大图"（large 是 mp4）→ 用封面 jpg 兜底
@@ -6948,7 +7219,8 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
         ? (post.preview_file_url || post.preview_url || post.large_file_url || "")
         : (post.large_file_url || post.full_url || post.file_url || post.preview_file_url || post.preview_url);
       if (!imageUrl) return;
-      if (galleryWorkspace.showDetail(this, this.imageProxyUrl(imageUrl, "", sourceId), `${this.sourceLabel(sourceId)} #${post.id || ""}`)) return;
+      const quick = !isVid ? () => void this.openPromptAgentForPost(post) : null;
+      if (galleryWorkspace.showDetail(this, this.imageProxyUrl(imageUrl, "", sourceId), `${this.sourceLabel(sourceId)} #${post.id || ""}`, quick)) return;
       this.removeDialog();
       const overlay = document.createElement("div");
       overlay.id = this.dialogId;
@@ -6959,6 +7231,19 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       // 预览同样走后端代理（第三方 CDN 直连会踩防盗链：i.pximg.net 无 Referer 一律 403）
       image.src = this.imageProxyUrl(imageUrl, "", sourceId);
       overlay.append(image);
+      const previewActions = document.createElement("div");
+      previewActions.className = "adg-image-preview-actions";
+      for (const [label, action] of [[uiText("关闭大图", "Close preview"), () => this.removeDialog()], ...(quick ? [[uiText("快速反推", "Quick caption"), quick]] : [])]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.onclick = action;
+        previewActions.append(button);
+      }
+      overlay.append(previewActions);
+      overlay.addEventListener("keydown", event => {
+        if (event.key === "Escape") { event.stopPropagation(); this.removeDialog(); }
+      });
       if (isVid) {
         const hint = document.createElement("div");
         hint.className = "adg-image-preview-hint";
@@ -6968,6 +7253,7 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       }
       overlay.addEventListener("mousedown", (event) => { if (event.target === overlay) this.removeDialog(); });
       document.body.append(overlay);
+      previewActions.querySelector("button")?.focus();
     }
 
     async openPromptEditor(card, post) {
@@ -7490,6 +7776,7 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
     }
 
     openDialog({ title, content, onApply, onCancel, showApply = true, applyLabel = uiText("应用", "Apply") }) {
+      this.hidePromptTooltip({ dismissed: true });
       this.removeDialog();
       const overlay = document.createElement("div");
       overlay.id = this.dialogId;
@@ -8366,14 +8653,16 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
           // P站 匹配 D站：开关变化不需要丢弃已有匹配（匹配是作品级的、与设置无关）
           this.settings.pixivMatch = normalizePixivMatch({ auto: matchAuto.checked });
           // 缩略图档位：setThumbWidth 只改设置 + 丢列步长反推基准，**不碰节点尺寸**；
-          // 让新档位生效走的是下面既有的 applyGridHeight() + search(resetPage) 两条原有行为。
+          // 让新档位生效走的是下面既有的 applyGridHeight() + search() 两条原有行为。
           this.setThumbWidth(Number(thumbSelect.value));
-          // P站 取图尺寸：只改设置本身；下面 search({resetPage:true}) 会重建网格，
+          // P站 取图尺寸：只改设置本身；下面 search() 会重建网格，
           // 已选中的卡片随之清空（与缩略图档位同样的既有行为），需重新选图。
           this.settings.imageSize = clampImageSize(sizeSelect.value);
           this.saveSettings();
           this.applyGridHeight();
-          this.search({ resetPage: true });
+          // 只是换缩略图/取图尺寸 ⇒ 重建**当前这一页**，不是新结果集：显式 resetPage:false。
+          // （resetPage 2026-10-19 起真的会归零浏览位置，传 true 会把用户从第 N 页踢回第 1 页。）
+          this.search({ resetPage: false });
         },
       });
     }
@@ -8908,6 +9197,7 @@ import { normalizeTags, stripFilterOwnedTokens, isDanbooruMetaTag, composeDanboo
       this.disposed = true;
       _danQueryFocusTargets.delete(this);
       this.controller?.abort();
+      this.promptTransfer?.abort();
       if (this.initialSearchTimer) {
         clearTimeout(this.initialSearchTimer);
         this.initialSearchTimer = null;

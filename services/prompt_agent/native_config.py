@@ -234,6 +234,10 @@ class NativeConfigSource:
     def resolve(self, source_id: str, overrides: dict | None = None, *, model=None) -> dict:
         return self._resolve(source_id, overrides, model=model)[0]
 
+    def resolve_for_listing(self, source_id: str, overrides: dict | None = None) -> dict:
+        """Read the transport for catalog discovery without choosing a run model."""
+        return self._resolve(source_id, overrides, for_listing=True)[0]
+
     def describe(self, source_id: str) -> dict:
         """Resolve a single live native identity without exporting credentials."""
         return self._resolve(source_id, for_listing=True)[1]

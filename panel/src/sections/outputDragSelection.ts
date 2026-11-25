@@ -1,4 +1,3 @@
-import { t as tr } from '../i18n'
 import { useOutputStore } from '../store/outputStore'
 import { computeMasonryLayout } from '../components/masonry'
 
@@ -24,16 +23,17 @@ export function initOutputDragSelection(options: OutputDragSelectionOptions): vo
   if (initialized) return
   initialized = true
 
-  let isDragging = false
-  let startPageX = 0, startPageY = 0
+  let pointerId = -1
+  let pressClientX = 0, pressClientY = 0
   let startContentX = 0, startContentY = 0
   let currentClientX = 0, currentClientY = 0
   let dragGrid: HTMLElement | null = null
-  let dragMoved = false
   let additiveSelection = false
   let selectionAtStart = new Set<string>()
   let rectEl: HTMLElement | null = null
   let justBoxed = false
+  let previousSelectionStyle = ''
+  let previousWebkitSelectionStyle = ''
 
   /**
    * 瀑布流框选：直接用与渲染相同的列填充布局反查「矩形覆盖了哪些卡」。
@@ -60,16 +60,15 @@ export function initOutputDragSelection(options: OutputDragSelectionOptions): vo
     return ids
   }
 
-  function getListCardIdsInRect(l: number, t: number, r: number, b: number): string[] {
+  function getListCardIdsInRect(l: number, t: number, r: number, b: number, grid: HTMLElement, viewport: DOMRect): string[] {
     const ids: string[] = []
-    const sx = window.scrollX, sy = window.scrollY
-    document.querySelectorAll('.outputs-card, .outputs-list-card').forEach(el => {
+    const offsetX = grid.scrollLeft - viewport.left, offsetY = grid.scrollTop - viewport.top
+    grid.querySelectorAll<HTMLElement>('.outputs-list-card[data-id]').forEach(el => {
       const cr = el.getBoundingClientRect()
-      const cardL = cr.left + sx, cardT = cr.top + sy
-      const cardR = cr.right + sx, cardB = cr.bottom + sy
+      const cardL = cr.left + offsetX, cardT = cr.top + offsetY
+      const cardR = cr.right + offsetX, cardB = cr.bottom + offsetY
       if (l < cardR && r > cardL && t < cardB && b > cardT) {
-        const id = (el as HTMLElement).dataset.id
-        if (id) ids.push(id)
+        ids.push(el.dataset.id!)
       }
     })
     return ids
@@ -80,17 +79,11 @@ export function initOutputDragSelection(options: OutputDragSelectionOptions): vo
     const prev = useOutputStore.getState().selectedIds
     if (prev.size === next.size && Array.from(next).every(id => prev.has(id))) return
     useOutputStore.setState({ selectedIds: next })
-    const batchCount = document.getElementById('outputsBatchCount')
-    if (batchCount) batchCount.textContent = tr("workspace.imagesSelected", { p0: next.size })
-    document.querySelectorAll('.outputs-card, .outputs-list-card').forEach(el => {
-      const id = (el as HTMLElement).dataset.id
-      if (id) el.classList.toggle('selected', next.has(id))
-    })
     options.onSelectionChanged()
   }
 
-  function updateGridDragSelection(): void {
-    if (!isDragging || !dragGrid || !rectEl) return
+  function updateDragSelection(): void {
+    if (!dragGrid || !rectEl) return
     const gridRect = dragGrid.getBoundingClientRect()
     const currentContentX = currentClientX - gridRect.left + dragGrid.scrollLeft
     const currentContentY = currentClientY - gridRect.top + dragGrid.scrollTop
@@ -112,107 +105,91 @@ export function initOutputDragSelection(options: OutputDragSelectionOptions): vo
     rectEl.style.width = Math.max(0, visualR - visualL) + 'px'
     rectEl.style.height = Math.max(0, visualB - visualT) + 'px'
 
-    if (Math.abs(currentContentX - startContentX) > 5 || Math.abs(currentContentY - startContentY) > 5) {
-      dragMoved = true
-      applySelectedIds(getGridCardIdsInRect(l, t, r, b, dragGrid))
-    }
+    applySelectedIds(useOutputStore.getState().viewMode === 'grid'
+      ? getGridCardIdsInRect(l, t, r, b, dragGrid)
+      : getListCardIdsInRect(l, t, r, b, dragGrid, gridRect))
   }
 
-  document.addEventListener('mousedown', (event: Event) => {
-    const mouse = event as MouseEvent
-    const target = event.target as HTMLElement
+  document.addEventListener('pointerdown', event => {
+    if (pointerId !== -1) return
+    justBoxed = false
+    if (event.button !== 0 || !event.isPrimary || event.pointerType === 'touch') return
+    const target = event.target as Element
     if (!target.closest('#sectionOutputs')) return
-    const grid = target.closest('.outputs-grid') as HTMLElement | null
+    const grid = target.closest<HTMLElement>('.outputs-grid')
     if (!grid) return
-    if (target.closest('.outputs-list-header, button, input, .outputs-empty, .outputs-toolbar, .outputs-batch-bar, .outputs-folder, [draggable="true"]')) return
-    if (mouse.button !== 0) return
+    if (target.closest('.outputs-list-header, button, input, select, textarea, a, .outputs-empty, .outputs-toolbar, .outputs-batch-bar, .outputs-folder, [data-output-folder], [data-output-group]')) return
+    const extend = event.ctrlKey || event.metaKey || event.shiftKey
+    if (!extend && target.closest<HTMLElement>('[data-output-drag]')?.draggable) return
 
-    isDragging = true
-    dragMoved = false
+    pointerId = event.pointerId
     dragGrid = grid
-    currentClientX = mouse.clientX
-    currentClientY = mouse.clientY
-    additiveSelection = mouse.ctrlKey || mouse.metaKey || mouse.shiftKey
-    selectionAtStart = new Set(useOutputStore.getState().selectedIds)
-    document.body.style.userSelect = 'none'
-    document.body.style.webkitUserSelect = 'none'
-    event.preventDefault()
-
-    startPageX = mouse.pageX
-    startPageY = mouse.pageY
+    additiveSelection = extend
+    selectionAtStart = extend ? useOutputStore.getState().selectedIds : new Set()
+    pressClientX = event.clientX
+    pressClientY = event.clientY
     const gridRect = grid.getBoundingClientRect()
-    startContentX = mouse.clientX - gridRect.left + grid.scrollLeft
-    startContentY = mouse.clientY - gridRect.top + grid.scrollTop
-
-    if (!additiveSelection) {
-      selectionAtStart.clear()
-      useOutputStore.getState().clearSelection()
-    }
-
-    rectEl = document.createElement('div')
-    rectEl.className = 'outputs-selection-rect'
-    rectEl.style.cssText = `position:fixed;left:${mouse.clientX}px;top:${mouse.clientY}px;width:0;height:0;z-index:99999;pointer-events:none`
-    document.body.appendChild(rectEl)
+    startContentX = event.clientX - gridRect.left + grid.scrollLeft
+    startContentY = event.clientY - gridRect.top + grid.scrollTop
   })
 
-  document.addEventListener('mousemove', (event: Event) => {
-    const mouse = event as MouseEvent
-    if (!isDragging || !rectEl) return
-    currentClientX = mouse.clientX
-    currentClientY = mouse.clientY
-
-    if (useOutputStore.getState().viewMode === 'grid' && dragGrid) {
-      updateGridDragSelection()
-      return
+  window.addEventListener('pointermove', event => {
+    if (event.pointerId !== pointerId || !dragGrid) return
+    if (!dragGrid.isConnected) { finish(); return }
+    if (!rectEl) {
+      if (Math.hypot(event.clientX - pressClientX, event.clientY - pressClientY) < 5) return
+      const style = document.body.style
+      previousSelectionStyle = style.userSelect
+      previousWebkitSelectionStyle = style.webkitUserSelect
+      style.userSelect = style.webkitUserSelect = 'none'
+      document.getSelection()?.removeAllRanges()
+      try { dragGrid.setPointerCapture(pointerId) } catch { /* window still receives pointer events */ }
+      rectEl = document.createElement('div')
+      rectEl.className = 'outputs-selection-rect'
+      rectEl.style.cssText = 'position:fixed;z-index:99999;pointer-events:none'
+      document.body.appendChild(rectEl)
     }
+    event.preventDefault()
+    currentClientX = event.clientX
+    currentClientY = event.clientY
 
-    const l = Math.min(startPageX, mouse.pageX)
-    const t = Math.min(startPageY, mouse.pageY)
-    const r = Math.max(startPageX, mouse.pageX)
-    const b = Math.max(startPageY, mouse.pageY)
-    const w = r - l, h = b - t
-    rectEl.style.left = (l - window.scrollX) + 'px'
-    rectEl.style.top = (t - window.scrollY) + 'px'
-    rectEl.style.width = w + 'px'
-    rectEl.style.height = h + 'px'
-    if (w > 5 || h > 5) {
-      dragMoved = true
-      applySelectedIds(getListCardIdsInRect(l, t, r, b))
-    }
-  })
+    updateDragSelection()
+  }, { passive: false })
 
-  document.querySelector('.outputs-grid')?.addEventListener('scroll', () => {
-    if (isDragging && useOutputStore.getState().viewMode === 'grid') updateGridDragSelection()
-  }, { passive: true })
+  document.querySelector('.outputs-grid')?.addEventListener('scroll', updateDragSelection, { passive: true })
 
-  document.addEventListener('mouseup', () => {
-    if (!isDragging) return
-    isDragging = false
+  function finish(swallowClick = false) {
+    const grid = dragGrid, id = pointerId
     dragGrid = null
-    document.body.style.userSelect = ''
-    document.body.style.webkitUserSelect = ''
-    if (rectEl) { rectEl.remove(); rectEl = null }
-    if (dragMoved && useOutputStore.getState().selectedIds.size > 0) justBoxed = true
-    options.onSelectionChanged()
+    pointerId = -1
+    selectionAtStart = new Set()
+    if (!rectEl) return
+    if (grid?.hasPointerCapture(id)) grid.releasePointerCapture(id)
+    document.body.style.userSelect = previousSelectionStyle
+    document.body.style.webkitUserSelect = previousWebkitSelectionStyle
+    rectEl.remove()
+    rectEl = null
+    justBoxed = swallowClick
+  }
+  window.addEventListener('pointerup', event => {
+    if (event.pointerId === pointerId) finish(true)
   })
+  window.addEventListener('pointercancel', event => { if (event.pointerId === pointerId) finish() })
+  window.addEventListener('lostpointercapture', event => { if (event.pointerId === pointerId) finish() })
 
-  document.addEventListener('click', (event: Event) => {
-    if (!justBoxed) return
+  document.addEventListener('dragstart', event => {
+    if (pointerId === -1) return
+    event.preventDefault()
+    event.stopPropagation()
+  }, true)
+
+  document.addEventListener('click', event => {
+    if (!justBoxed || !event.detail) return
     justBoxed = false
     event.preventDefault()
     event.stopPropagation()
   }, true)
 
-  const cancelDrag = () => {
-    if (!isDragging) return
-    isDragging = false
-    dragGrid = null
-    document.body.style.userSelect = ''
-    document.body.style.webkitUserSelect = ''
-    if (rectEl) { rectEl.remove(); rectEl = null }
-    options.onSelectionChanged()
-  }
-  window.addEventListener('blur', cancelDrag)
-  document.addEventListener('visibilitychange', () => { if (document.hidden) cancelDrag() })
-  document.addEventListener('mouseleave', cancelDrag)
+  window.addEventListener('blur', () => finish())
+  document.addEventListener('visibilitychange', () => { if (document.hidden) finish() })
 }

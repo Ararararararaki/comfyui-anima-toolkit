@@ -151,6 +151,25 @@ def host_references(mode) -> References:
         if index is None:
             raise RuntimeError("Character catalog is not ready")
         rows = index.search(query, limit=3)["results"]
+        if not rows:
+            from ...anima_tag_index import get_index as get_tag_index, normalize_key
+            tag_index = get_tag_index()
+            for candidate in tag_index.suggest(query):
+                identity = tag_index.characters.get(candidate["tag_key"])
+                if not identity:
+                    continue
+                tag = identity["t"]
+                series = tag_index.series.get(identity.get("s"), {})
+                name = tag.split(" (", 1)[0].replace("_", " ")
+                aliases = [tag, name, *identity.get("zh", [])]
+                if normalize_key(query) not in map(normalize_key, aliases):
+                    continue
+                rows.append({"slug": _key(tag), "name": name.title(), "zh": next(iter(identity.get("zh", [])), ""),
+                             "series": series.get("sn") or series.get("n", ""), "trigger": _key(tag),
+                             "source": "local_character_aliases", "source_url": identity.get("source_url", ""),
+                             "features": identity.get("features", [])})
+                if len(rows) == 3:
+                    break
         if not rows or not any(row.get("features") or row.get("outfit") for row in rows):
             from ..character_catalog import current
             try:

@@ -205,11 +205,14 @@ class GalleryWorkspace {
     try { localStorage.setItem(STORAGE, JSON.stringify(this.geometry())); } catch {}
   }
 
-  showDetail(ui, url, title) {
+  showDetail(ui, url, title, quickCaption = null) {
     if (this.ui !== ui || !this.valid()) return false;
     this.clearDetail();
     const image = make('img', ''); image.alt = title; image.src = url;
-    this.detail.append(button(uiText('关闭大图', "Close preview"), () => { this.clearDetail(); this.relayout(); }), make('p', '', title), image);
+    const close = button(uiText('关闭大图', "Close preview"), () => { this.clearDetail(); this.relayout(); });
+    this.detail.append(close);
+    if (quickCaption) this.detail.append(button(uiText('快速反推', 'Quick caption'), quickCaption));
+    this.detail.append(make('p', '', title), image);
     this.detail.hidden = false; this.relayout(); return true;
   }
   clearDetail() {

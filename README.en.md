@@ -4,17 +4,15 @@
 
 A ComfyUI custom-node pack and local toolbox for LoRAs, prompts, reference images and generated outputs. Built for Anima workflows, with other model families supported by individual tools. It manages inference workflows; it does not train LoRAs.
 
-Current release: **2.37.0**. By 时运Toki. The combined distribution including MOSS Layout Studio is GPL-3.0; original MIT grants remain valid. See [licensing](licenses/README.md). QQ community: **758086740**.
+Current release: **2.38.0**. By 时运Toki. The combined distribution including MOSS Layout Studio is GPL-3.0; original MIT grants remain valid. See [licensing](licenses/README.md). QQ community: **758086740**.
 
-## What's new in 2.37.0
+## What's new in 2.38.0
 
-- Manage API connections in Prompt Agent: create, edit, duplicate, delete, test and apply them to a node. Configure your own DSH directory, profile and Relay from the same dialog. See the [Agent setup guide](services/prompt_agent/README.md#english-setup).
-- Fix blank custom widgets in the modern node interface. Resized output fields persist when the workflow is saved.
-- Reduce temporary memory during repeated gallery image decoding without changing image dimensions or pixels. Full workflow reruns still need verification.
-- Draw MOSS layout regions, type prompts directly, use reference images and templates, or expand selected regions through your existing Agent. [Import an example](examples/MOSS-Layout-Editor-Agent.json); direct compilation needs no model call.
-- Add optional character-catalog updates and source-character lookup. Move image editing tools below the preview and improve light-theme button states.
+- Drag from an unselected thumbnail to select images in Outputs. Click to select before dragging a file out. New images keep appearing while background processing is paused. Fixed the positive prompt for branched workflows that share a sampler.
+- Prompt Agent keeps a model choice per connection and supports reusable expansion instructions. Choose a prompt format or turn off LLM refinement to use WD14 alone.
+- Adjust the active node's weights, trigger words, and order from the LoRA browser. The gallery preview offers full-size action buttons. Use **Swap dimensions** on TK Empty Latent to switch between portrait and landscape.
 
-Restart ComfyUI once after this upgrade, then hard-refresh the page. Later connection changes and model switches take effect on the next request without restarting. Personal credentials and models are not included. [Changelog](CHANGELOG.md).
+Restart ComfyUI once after upgrading and refresh the browser. [Changelog](CHANGELOG.md).
 
 ## Language coverage
 

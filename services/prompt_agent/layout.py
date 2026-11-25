@@ -66,6 +66,11 @@ async def accept_layout(runtime, request, tensor=None):
             raise AgentError("请选择有效的布局区域。")
     usage = None
     options = request.get("options", {})
+    # 「本次附加指令」必须随布局扩写一起送到模型（此前该路径完全没接，用户填了等于没填）。
+    custom_instructions = request.get("custom_instructions", "")
+    if not isinstance(custom_instructions, str):
+        raise AgentError("本次附加指令必须是文字。")
+    custom_instructions = custom_instructions.strip()
     expand = request["layout"].get("llm_expand", True)
     if type(expand) is not bool:
         raise AgentError("布局扩写开关必须是布尔值。")
@@ -80,7 +85,8 @@ async def accept_layout(runtime, request, tensor=None):
         schema = object_schema({"summary": {"type": "string"}, "items": {
             "type": "array", "items": object_schema({"index": {"type": "integer"}, "caption": {"type": "string"}})}})
         skill = runtime.skills.compose(runtime.skills.get(MOSS_SKILL_ID), options.get("auxiliary_skills", [])) if options.get("auxiliary_skills") else None
-        context = {"layout": draft, "instruction": request.get("instruction", "")}
+        context = {"layout": draft, "instruction": request.get("instruction", ""),
+                   "user_custom_instructions": custom_instructions}
         if indices is not None:
             context["expand_only_indices"] = indices
         if skill:
@@ -110,7 +116,11 @@ async def accept_layout(runtime, request, tensor=None):
             "The application preserves all boxes, labels and exact visible lettering. Describe text styling "
             "consistent with its supplied text. Never invent additional subjects or lettering. "
             "Global caption describes composition, environment and light; bind individual features to their own region. "
-            "Do not claim tool execution. Schema: " + json.dumps(schema))}, {"role": "user", "content": content}]
+            + ("USER CUSTOM INSTRUCTIONS: follow this request as the highest-priority content requirement, above the layout's "
+               "current description and the supplied image. If it asks to remove or change something (for example removing "
+               "a hat or an accessory), the captions must reflect that change; never restate the original instead. "
+               if custom_instructions else "")
+            + "Do not claim tool execution. Schema: " + json.dumps(schema))}, {"role": "user", "content": content}]
         response = await complete_structured(provider, messages, schema, lambda value: merge_captions(draft, value, indices))
         draft = merge_captions(draft, response, indices)
         usage = {"source": options.get("vision_provider", "current"), "requested": config.get("model", ""),

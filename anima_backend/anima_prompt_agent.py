@@ -74,6 +74,10 @@ class TkPromptAgent:
             raise AgentError("反推参数必须是有效 JSON 对象") from error
         if not isinstance(options, dict):
             raise AgentError("反推参数必须是 JSON 对象")
+        source = options.get("vision_provider") or "current"
+        selection = {"source": source, "model": options.get("vision_model", "")}
+        if options.get("dsh_transport") == "agent":
+            selection["dsh_transport"] = "agent"
         skill_id = options.get("expansion_skill", "")
         if layout is not None:
             # Connected editor is the authoritative source for this run. Never
@@ -90,7 +94,8 @@ class TkPromptAgent:
             result = await await_interruptible(runtime.execution.execute("layout-accept", {
                 "session_id": sid, "revision": state["revision"], "profile": "krea2",
                 "layout": layout, "instruction": options.get("expansion_instruction") or user_instruction,
-                "options": options, "locks": locks}, tensor=image))
+                "options": options, "model_selection": selection, "locks": locks,
+                "custom_instructions": custom_instructions}, tensor=image))
             return {"ui": {"prompt": [result["prompt"]], "message": [result["message"]], "state": [result["state"]],
                            "layout_result": [True], "interrogation": [result.get("interrogation", {})]},
                     "result": (result["message"], result["prompt"])}
@@ -99,7 +104,8 @@ class TkPromptAgent:
                 raise AgentError("Final Prompt 为空。创作请先发送文字指令；图片反推请连接 IMAGE，并在‘节点运行方式’选‘反推并替换/加入’，然后运行节点。")
             if approved_profile != profile:
                 raise AgentError("目标 Profile 与已确认 Prompt 不一致，请先 Convert 并确认新 Prompt")
-            prompt = validate_skill_prompt(model_profile, approved_prompt, skill_id)
+            prompt = (approved_prompt if "output_format" in options else
+                      validate_skill_prompt(model_profile, approved_prompt, skill_id))
             return {"ui": {"prompt": [prompt], "message": [agent_response]}, "result": (agent_response, prompt)}
         if execution not in ("snapshot", "execute"):
             raise AgentError("未知执行方式")
@@ -113,19 +119,18 @@ class TkPromptAgent:
         if interrogation_action != "none":
             try:
                 descriptor = json.loads(interrogation_image) if interrogation_image else None
-                options = json.loads(interrogation_options or "{}")
             except ValueError as error:
                 raise AgentError("反推图片与参数必须是有效 JSON") from error
             result = await await_interruptible(runtime.execution.execute("interrogate-accept", {
                 "session_id": sid, "revision": state["revision"], "profile": profile,
-                "source": interrogation_source, "image": descriptor, "options": options,
-                "action": interrogation_action, "locks": locks}, tensor=image))
+                "source": interrogation_source, "image": descriptor, "options": options, "model_selection": selection,
+                "action": interrogation_action, "locks": locks, "custom_instructions": custom_instructions}, tensor=image))
             return {"ui": {"prompt": [result["prompt"]], "message": [result["message"]], "state": [result["state"]],
                            "interrogation": [result["interrogation"]], "warnings": [result.get("warnings", [])]}, "result": (result["message"], result["prompt"])}
         result = await await_interruptible(runtime.execution.execute("edit", {"session_id": sid, "revision": state["revision"], "profile": profile,
             "mode": mode or "create", "current_prompt": current_prompt, "instruction": user_instruction,
             "preset": preset or "default", "custom_instructions": custom_instructions, "locks": locks, "scope": scope,
-            "model_selection": {"source": options.get("vision_provider", "current"), "model": options.get("vision_model", "")},
+            "model_selection": selection,
             "generation_strategy": generation_strategy or "guided"}))
         return {"ui": {"prompt": [result["prompt"]], "message": [result["message"]], "state": [result["state"]]},
                 "result": (result["message"], result["prompt"])}

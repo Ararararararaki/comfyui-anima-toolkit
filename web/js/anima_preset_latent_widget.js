@@ -54,13 +54,6 @@ import { uiText } from "./anima_node_i18n.js";
     return Math.min(maximum, Math.max(minimum, snapResolution(value)));
   }
 
-  function setWidgetValue(node, widget, value) {
-    if (!widget || widget.value === value) return;
-    widget.value = value;
-    if (typeof widget.callback === "function") widget.callback(value);
-    node.graph?.change();
-  }
-
   function ensureStyles() {
     if (document.getElementById("anima-preset-latent-style")) return;
     const style = document.createElement("style");
@@ -69,10 +62,14 @@ import { uiText } from "./anima_node_i18n.js";
       .anima-preset-latent { position:relative; z-index:2; pointer-events:auto; display:flex; flex-direction:column; gap:4px; padding:5px; min-width:210px; font-family:Inter,system-ui,sans-serif; }
       .anima-preset-latent-row { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
       .anima-preset-latent button { border:1px solid rgba(255,255,255,.1); border-radius:5px; background:rgba(255,255,255,.05); color:#c8c9cb; cursor:pointer; font-size:10px; line-height:20px; padding:0 7px; transition:.15s ease; }
-      .anima-preset-latent button:hover { background:rgba(94,106,210,.2); color:#fff; border-color:rgba(122,134,230,.55); }
+      .anima-preset-latent button:hover:enabled { background:rgba(94,106,210,.2); color:#fff; border-color:rgba(122,134,230,.55); }
       .anima-preset-latent button.is-active { background:#5e6ad2; color:#fff; border-color:#7b83e0; }
       .anima-preset-latent .apl-control-row { justify-content:flex-end; }
       .anima-preset-latent .apl-control-label { margin-right:auto; color:#8a8f98; font-size:10px; }
+      .anima-preset-latent .apl-swap-resolution { white-space:nowrap; background:var(--comfy-input-bg, #25262c); color:var(--fg-color, #e8e8eb); border-color:var(--border-color, #555863); }
+      .anima-preset-latent .apl-swap-resolution:hover:enabled { background:var(--comfy-menu-bg, #333746); border-color:var(--p-primary-color, #7b83e0); color:var(--fg-color, #fff); }
+      .anima-preset-latent .apl-swap-resolution:focus-visible { outline:2px solid var(--p-primary-color, #7b83e0); outline-offset:1px; }
+      .anima-preset-latent .apl-swap-resolution:disabled { opacity:.55; cursor:default; }
       .anima-preset-latent .apl-scale-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:3px; }
       .anima-preset-latent .apl-scale-list { display:flex; flex-direction:column; gap:2px; min-width:0; }
       .anima-preset-latent .apl-scale-option { display:flex; align-items:center; justify-content:space-between; width:100%; min-height:22px; box-sizing:border-box; padding:0 7px; font-variant-numeric:tabular-nums; }
@@ -132,18 +129,42 @@ import { uiText } from "./anima_node_i18n.js";
       return RATIO_DEFINITIONS.find((ratio) => Math.abs(current - ratio.width / ratio.height) < 0.015) || null;
     }
 
+    setResolution({ width, height }) {
+      const changes = [
+        [this.widthWidget, normalizeWidgetResolution(this.widthWidget, width)],
+        [this.heightWidget, normalizeWidgetResolution(this.heightWidget, height)],
+      ].filter(([widget, value]) => widget.value !== value);
+      if (!changes.length) return;
+      // Update both dimensions before notifying listeners so they see a complete resolution.
+      for (const [widget, value] of changes) widget.value = value;
+      for (const [widget, value] of changes) {
+        if (typeof widget.callback === "function") widget.callback(value);
+      }
+      this.node.graph?.change();
+    }
+
+    hasLinkedSize() {
+      return this.node.inputs?.some(input => (input.name === "width" || input.name === "height") && input.link != null);
+    }
+
+    swapResolution() {
+      const { width, height } = this.currentResolution();
+      if (this.hasLinkedSize() || width === height) return;
+      this.closeRatioMenu();
+      this.setResolution({ width: height, height: width });
+      this.render();
+    }
+
     applyScale(factor) {
-      const current = this.currentResolution();
-      setWidgetValue(this.node, this.widthWidget, normalizeWidgetResolution(this.widthWidget, current.width * factor));
-      setWidgetValue(this.node, this.heightWidget, normalizeWidgetResolution(this.heightWidget, current.height * factor));
+      const { width, height } = this.currentResolution();
+      this.setResolution({ width: width * factor, height: height * factor });
       this.render();
       this.refreshRatioMenu();
     }
 
     applyRatio(ratio, edgeScale) {
       const next = calculateRatioResolution(STANDARD_LONG_EDGE, ratio.width, ratio.height, edgeScale);
-      setWidgetValue(this.node, this.widthWidget, normalizeWidgetResolution(this.widthWidget, next.width));
-      setWidgetValue(this.node, this.heightWidget, normalizeWidgetResolution(this.heightWidget, next.height));
+      this.setResolution(next);
       this.closeRatioMenu();
       this.render();
     }
@@ -159,8 +180,7 @@ import { uiText } from "./anima_node_i18n.js";
       const current = this.currentResolution();
       const longEdge = Math.max(current.width, current.height);
       const next = calculateRatioResolution(longEdge, ratio.width, ratio.height, 1);
-      setWidgetValue(this.node, this.widthWidget, normalizeWidgetResolution(this.widthWidget, next.width));
-      setWidgetValue(this.node, this.heightWidget, normalizeWidgetResolution(this.heightWidget, next.height));
+      this.setResolution(next);
       this.render();
       this.refreshRatioMenu();
     }
@@ -320,6 +340,15 @@ import { uiText } from "./anima_node_i18n.js";
       scaleLabel.className = "apl-control-label";
       scaleLabel.textContent = uiText("缩放倍率", "Scale");
       controlRow.appendChild(scaleLabel);
+      const swapButton = document.createElement("button");
+      swapButton.type = "button";
+      swapButton.className = "apl-swap-resolution";
+      swapButton.textContent = uiText("交换宽高", "Swap W/H");
+      swapButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        this.swapResolution();
+      });
+      controlRow.appendChild(swapButton);
       const ratioTrigger = document.createElement("button");
       ratioTrigger.type = "button";
       ratioTrigger.className = "apl-ratio-trigger";
@@ -437,10 +466,18 @@ import { uiText } from "./anima_node_i18n.js";
       const currentMain = this.container.querySelector(".apl-current-main");
       const currentScale = this.container.querySelector(".apl-current-scale");
       const ratioTrigger = this.container.querySelector(".apl-ratio-trigger");
+      const swapButton = this.container.querySelector(".apl-swap-resolution");
       const scaleOptions = [...this.container.querySelectorAll(".apl-scale-option")];
       if (!currentMain || !currentScale || !ratioTrigger) return;
       const current = this.currentResolution();
       const ratio = this.currentRatio();
+      const linkedSize = this.hasLinkedSize();
+      swapButton.disabled = linkedSize || current.width === current.height;
+      swapButton.title = linkedSize
+        ? uiText("宽度或高度由连线控制", "Width or height is controlled by a connection")
+        : current.width === current.height
+          ? uiText("当前宽高相同", "Width and height are equal")
+          : uiText(`交换为 ${current.height}×${current.width}`, `Swap to ${current.height}×${current.width}`);
       currentMain.textContent = uiText(`当前 ${current.width}×${current.height}`, `Current ${current.width}×${current.height}`);
       currentScale.textContent = uiText(`标准长边 ${STANDARD_LONG_EDGE} · ${formatScale(longEdgeScaleOf(current.width, current.height))}`, `Standard long edge ${STANDARD_LONG_EDGE} · ${formatScale(longEdgeScaleOf(current.width, current.height))}`);
       for (const button of scaleOptions) {
@@ -477,6 +514,12 @@ import { uiText } from "./anima_node_i18n.js";
       name: "Anima.PresetEmptyLatent.Widget",
       async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
+        const originalConnectionsChange = nodeType.prototype.onConnectionsChange;
+        nodeType.prototype.onConnectionsChange = function (...args) {
+          const result = originalConnectionsChange?.apply(this, args);
+          this._animaPresetLatentUI?.render();
+          return result;
+        };
         const original = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
           const result = original?.apply(this, arguments);

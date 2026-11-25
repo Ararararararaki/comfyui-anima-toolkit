@@ -149,7 +149,7 @@ def _reject_explicit_refusal(text):
         raise ModelRefusal("模型明确拒绝了此请求；拒绝回复未写入 Final Prompt，已停止本轮，不自动重试。")
 
 
-async def complete_structured(provider, messages: list[dict], schema: dict, validate, *, unwrap_json_string=False) -> dict:
+async def complete_structured(provider, messages: list[dict], schema: dict, validate, *, unwrap_json_string=False, prompt_fallback=False) -> dict:
     """Share the same bounded response repair policy for plans and edits."""
     # JSON-object transports need an explicit JSON instruction and schema.
     contract = ("Return exactly one valid JSON document matching this JSON schema. "
@@ -171,15 +171,41 @@ async def complete_structured(provider, messages: list[dict], schema: dict, vali
         messages.insert(0, {"role": "system", "content": contract})
     for attempt in range(2):
         raw = await provider.complete(messages, schema)
+        parsed = False
         try:
             _reject_explicit_refusal(raw)
             result = parse_response(raw, schema, unwrap_json_string=unwrap_json_string)
+            parsed = True
             _reject_explicit_refusal(result.get("prompt"))
             validate(result)
             return result
         except ModelRefusal:
             raise
         except AgentError as error:
+            operation_schema_error = False
+            if prompt_fallback and "operations" in schema.get("properties", {}):
+                try:
+                    decoded = json.loads(raw)
+                    if isinstance(decoded, dict) and "operations" in decoded:
+                        _validate(decoded["operations"], schema["properties"]["operations"])
+                except SchemaValidationError:
+                    operation_schema_error = True
+                except (ValueError, TypeError):
+                    pass
+            if prompt_fallback and not parsed and not operation_schema_error and isinstance(raw, str) and raw.strip():
+                # A provider may ignore the JSON envelope. Keep its output on the
+                # first response instead of paying to regenerate/discard it.
+                try:
+                    value = json.loads(raw)
+                except (ValueError, TypeError):
+                    value = raw
+                candidate = value.get("prompt", value.get("caption", raw)) if isinstance(value, dict) else value
+                if not isinstance(candidate, (str, dict, list)) or not candidate:
+                    candidate = raw
+                _reject_explicit_refusal(candidate)
+                return {"caption": "", "prompt": candidate,
+                        **({"operations": []} if "operations" in schema.get("properties", {}) else {}),
+                        "_format_warning": "模型未使用约定的返回结构；已保留原始提示词，未重试或丢弃。"}
             if attempt:
                 raise AgentError(f"模型响应修复后仍无效：{error}") from error
             messages = messages + [{"role": "user", "content": json.dumps({

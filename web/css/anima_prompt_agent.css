@@ -19,6 +19,7 @@
 }
 .tk-pa-panel *, .tk-pa-panel *::before, .tk-pa-panel *::after { box-sizing: border-box; }
 .tk-pa-panel [hidden] { display: none !important; }
+.tk-pa-dialog [hidden] { display: none !important; }
 .tk-pa-tabs { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--tk-pa-border); border-radius: 9px; background: var(--tk-pa-input); }
 .tk-pa-tab { flex: 1; padding: 7px 10px; border-color: transparent; background: transparent; color: var(--tk-pa-muted); }
 .tk-pa-tab.is-selected { color: var(--tk-pa-text); font-weight: 600; border-color: var(--tk-pa-border); background: color-mix(in srgb, var(--tk-pa-primary) 12%, var(--tk-pa-input)); }
@@ -33,9 +34,14 @@
 .tk-pa-image-drop .tk-pa-note { text-align: center; }
 .tk-pa-image-drop .tk-pa-actions { justify-content: center; }
 .tk-pa-toolbar { display: grid; grid-template-columns: 1.15fr .85fr 1.2fr; gap: 9px; }
+.tk-pa-skill-toolbar { grid-template-columns: minmax(0, 1fr); }
 .tk-pa-preset-hint { margin-top: -4px; }
+.tk-pa-expansion-presets { flex-wrap: wrap; }
+.tk-pa-expansion-presets select { flex: 1 1 180px; width: auto; }
+.tk-pa-expansion-preset-controls { display: flex; flex-direction: column; gap: 4px; }
 .tk-pa-thresholds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .tk-pa-field { display: flex; flex-direction: column; min-width: 0; gap: 5px; }
+.tk-pa-editing-controls { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .tk-pa-label { color: var(--tk-pa-muted); font-size: 11px; font-weight: 600; }
 .tk-pa-input {
   width: 100%;
@@ -164,6 +170,9 @@
 .tk-pa-settings-dialog .tk-pa-dialog-head { position: sticky; top: 0; background: var(--comfy-menu-bg); z-index: 1; }
 .tk-pa-settings-content { display: flex; flex-direction: column; gap: 16px; padding: 16px; max-height: calc(88vh - 66px); overflow: auto; }
 .tk-pa-settings-section { display: flex; flex-direction: column; gap: 12px; }
+.tk-pa-settings-group { border-top: 1px solid var(--tk-pa-border); padding-top: 12px; }
+.tk-pa-settings-heading { margin: 0; font-size: 13px; font-weight: 600; color: var(--tk-pa-text); }
+.tk-pa-settings-dialog .tk-pa-settings-group:first-child { border-top: 0; padding-top: 0; }
 .tk-pa-settings-dialog .tk-pa-input { width: 100%; box-sizing: border-box; }
 .tk-pa-panel > .tk-pa-actions { align-items: center; justify-content: space-between; }
 .tk-pa-field:has(> input[type=checkbox]) { flex-direction: row; align-items: center; justify-content: space-between; }

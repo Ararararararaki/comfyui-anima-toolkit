@@ -142,8 +142,7 @@ class PromptAgent:
                 raise AgentError("输入过长")
             if not instruction.strip() and mode not in ("optimize", "convert"):
                 raise AgentError("请输入本轮编辑指令")
-            if not start_new and (is_layout_prompt(state["prompt"], state.get("prompt_skill", "")) or
-                                  is_layout_prompt(seed, request.get("expansion_skill") or state.get("prompt_skill", ""))):
+            if not start_new and (is_layout_prompt(state["prompt"]) or is_layout_prompt(seed)):
                 raise AgentError("MOSS Layout 是结构化 Final Prompt，当前分区编辑不支持；请重新看图扩写 Layout，或清空后创建 Caption。")
             profile = self.profiles.get(request.get("profile") or "anima")
             request.update(mode=mode, instruction=instruction, locks=_section_list(request.get("locks", []), "锁定"),
@@ -152,6 +151,9 @@ class PromptAgent:
             strategy = request.get("generation_strategy") or "guided"
             if strategy not in ("direct", "guided", "native"):
                 raise AgentError("创作方式必须是 direct、guided 或 native")
+            selection = request.get("model_selection")
+            if strategy == "native" and isinstance(selection, dict) and selection.get("dsh_transport") == "agent":
+                strategy = "direct"
             request["generation_strategy"] = strategy
             plain = strategy in ("direct", "native") and not request["locks"] and not request["scope"] and mode != "optimize"
             if start_new:
@@ -298,16 +300,18 @@ class PromptAgent:
             if not isinstance(skill_id, str):
                 raise AgentError("扩写 Skill 必须是文字")
             raw = request.get("prompt", "")
-            if not isinstance(raw, str) or not raw.strip() or len(raw) > 12000:
+            preserve_format = request.get("preserve_output_format") is True
+            if not isinstance(raw, str) or not raw.strip() or (not preserve_format and len(raw) > 12000):
                 raise AgentError("请先取得有效的反推 Prompt")
             if action == "append" and state["prompt"] and state["profile"] != profile.id:
                 raise AgentError("追加前请先 Convert 到当前目标 Profile")
             if action == "replace" and state["prompt"] and locks:
                 raise AgentError("替换会覆盖锁定内容，请先解除锁定或选择追加")
-            raw = validate_skill_prompt(profile, raw, skill_id)
-            layout = is_layout_prompt(raw, skill_id)
+            if not preserve_format:
+                raw = validate_skill_prompt(profile, raw, skill_id)
+            layout = is_layout_prompt(raw)
             if action == "append" and state["prompt"] and (layout or
-                    is_layout_prompt(state["prompt"], state.get("prompt_skill", ""))):
+                    is_layout_prompt(state["prompt"])):
                 raise AgentError("MOSS Layout 不能追加或拼接为文本；请选择替换，或重新扩写完整 Layout。")
             prompt, pending = raw, raw
             if action == "append" and state["prompt"]:
@@ -317,7 +321,8 @@ class PromptAgent:
                     pending = state["unclassified_prompt"] + separator + raw
             if action == "append" and state["prompt"] and state.get("prompt_skill") == MOSS_SKILL_ID:
                 skill_id = MOSS_SKILL_ID
-            prompt = validate_skill_prompt(profile, prompt, skill_id)
+            if not preserve_format:
+                prompt = validate_skill_prompt(profile, prompt, skill_id)
             before = snapshot(state)
             if action == "replace":
                 state["sections"] = {name: [] for name in SECTIONS}

@@ -37,6 +37,7 @@ Windows 上 stat 极贵）。所以本模块的轮询**不调用它** —— 自
 from __future__ import annotations
 
 import asyncio
+from bisect import bisect_right
 import copy
 import functools
 import importlib
@@ -53,6 +54,8 @@ except ImportError:  # Standalone diagnostics load this file outside its package
 
 _FIRST_DELAY_SEC = 10.0   # 首轮启动延迟：错开 ComfyUI 自身的启动 IO
 _MIN_GAP_SEC = 0.5        # 单轮超时后的最小间隔，防热循环
+_DISCOVERY_INTERVAL_SEC = 4.0
+_DISCOVERY_BATCH = 64
 _PROBE_MAX_DIRS = 4000    # 探测时最多枚举多少个目录（防御异常深的树）
 _IMAGE_EXTS = (".png", ".webp", ".jpg", ".jpeg")  # 与 anima_gallery.scan_output_files 对齐
 _BACKOFF_AFTER = 2        # 连续 N 轮无变化后开始退避
@@ -662,35 +665,61 @@ def _notify_catalog_change(index):
 
 
 def _known_loop():
-    """Independent cheap registration lane; no speculative decoding or scans."""
+    """Register saved paths independently of full metadata and thumbnail work."""
     for predecessor in _PREDECESSORS:
         while predecessor.is_alive() and not _STOP.is_set():
             predecessor.join(0.25)
+    next_probe = time.monotonic() + _DISCOVERY_INTERVAL_SEC
+    cursor = ""
     while not _STOP.is_set():
-        _KNOWN_WAKE.wait()
+        signalled = _KNOWN_WAKE.wait(max(0.0, next_probe - time.monotonic()))
         _KNOWN_WAKE.clear()
         if _STOP.is_set():
             break
-        if _STOP.wait(0.05):
+        if signalled and _STOP.wait(0.05):
             break
         with _STATUS_LOCK:
-            paths = tuple(_KNOWN_PENDING)
+            paths = set(_KNOWN_PENDING)
             _KNOWN_PENDING.clear()
-            _KNOWN_STATUS.update(active=True, queued=0)
+            _KNOWN_STATUS["queued"] = 0
+        event_paths = bool(paths)
         try:
+            discover = False
+            now = time.monotonic()
+            if now >= next_probe:
+                next_probe = now + _DISCOVERY_INTERVAL_SEC
+                discover = bool(background_budget.defer_reason())
+            if not paths and not discover:
+                continue
+            with _STATUS_LOCK:
+                _KNOWN_STATUS["active"] = True
             root = _safe_call(_CFG["output_root_getter"], "output_root_getter")
             index_path = _safe_call(_CFG["index_path_getter"], "index_path_getter")
             gallery = _plugin_module("anima_gallery")
-            if paths and root and index_path and gallery is not None:
+            if not root or not index_path or gallery is None:
+                continue
+            if discover:
+                # Some save nodes and API jobs emit no usable `executed` event.
+                # Enumerate names only and stat at most one batch of uncatalogued
+                # files. Cycle past files that are still being written or unreadable.
+                rels, _ = _probe(root)
+                missing = sorted(rels - gallery.index_snapshot(index_path)["entries"].keys())
+                start = bisect_right(missing, cursor)
+                batch = missing[start:start + _DISCOVERY_BATCH]
+                cursor = batch[-1] if batch and start + len(batch) < len(missing) else ""
+                paths.update(batch)
+            if paths and not _STOP.is_set():
                 result = gallery.register_outputs(root, index_path, paths)
                 with _STATUS_LOCK:
                     _KNOWN_STATUS["registered"] += len(result["stats"]["paths"])
                     _KNOWN_STATUS["lastError"] = None
-                request_warmup("known-outputs")
+                if event_paths:
+                    request_warmup("known-outputs")
         except Exception as exc:
             with _STATUS_LOCK:
                 _KNOWN_STATUS["lastError"] = str(exc)
-            request_warmup("known-registration-failed")
+            if event_paths:
+                request_warmup("known-registration-failed")
         finally:
             with _STATUS_LOCK:
                 _KNOWN_STATUS["active"] = False

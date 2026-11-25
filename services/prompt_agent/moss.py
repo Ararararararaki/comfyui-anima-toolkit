@@ -24,8 +24,8 @@ MOSS_DRAFT_RULES = (
     "detail alone does not require Layout. Use Layout for independently placed text, panels or controlled object relationships. "
     "Caption is a cohesive finished prose prompt, English unless the user requests another language. "
     "Explicit user requests to translate or replace visible text take precedence over copying source wording or language. For requested translation, text items contain the target-language wording and their captions describe target-language lettering; do not keep original English, Japanese or other source-language copy as the intended rendered text. Otherwise preserve exact visible wording, capitalization, punctuation and intended line breaks in its original language. "
-    "For Caption put an object with only caption in the prompt field. "
-    "For Layout put an editable pixel draft OBJECT in the prompt field, with exactly width, height, "
+    "For Caption return prose directly. "
+    "For Layout return an editable pixel draft JSON object with exactly width, height, "
     "bbox_coord_space=abs, bbox_format=xyxy, summary and items. width/height are positive integers matching the supplied canvas; generation alignment is handled upstream, "
     "honor requested dimensions or choose an appropriate canvas (default 1024x1024). summary requires caption; "
     "optional meta/palette are string arrays, canvas is single/multi_panel/collage. items is a nonempty flat array; "
@@ -34,7 +34,7 @@ MOSS_DRAFT_RULES = (
     "Do not add other fields, child items, IDs, explanatory notes or Markdown. Boxes must have positive area inside the canvas. "
     "Do not calculate centralized coordinates: application code will round and convert the draft into the final "
     "single-line abs_centralized/yxyx JSON string. All compilation happens in memory; do not create files or claim tool execution. "
-    "Do not serialize the prompt object as a JSON string. Return one JSON layer; application code compiles the final prompt text. "
+    "Return the Layout object directly; application code compiles it into the final prompt text. "
 )
 
 
@@ -267,17 +267,26 @@ def layout_dimensions(draft_text):
 
 
 def validate_skill_prompt(profile, text, skill_id=""):
-    """Final gate for expansion, confirmation and snapshot; ordinary profiles stay strict."""
+    """Keep final user text usable across profiles; format preferences are advisory."""
     if skill_id != MOSS_SKILL_ID:
-        return profile.validate_snapshot(text)
+        try:
+            return profile.validate_snapshot(text)
+        except AgentError:
+            return _prompt_text(text)
+    # The editor/compiler validates geometry separately. Final Prompt is a
+    # user-owned text document and may contain prose, tags or a custom format.
     text = _prompt_text(text)
-    if text.startswith(("{", "[")):
-        return _encode(_layout(_decode(text)))
-    return _caption(text)
+    return text
 
 
-def is_layout_prompt(text, skill_id=""):
-    return skill_id == MOSS_SKILL_ID and isinstance(text, str) and text.lstrip().startswith(("{", "["))
+def is_layout_prompt(text):
+    if not isinstance(text, str) or not text.lstrip().startswith("{"):
+        return False
+    try:
+        _layout(_decode(text))
+    except AgentError:
+        return False
+    return True
 
 
 def retain_moss_names(prompt, names, copyrights=()):
@@ -290,7 +299,10 @@ def retain_moss_names(prompt, names, copyrights=()):
         return prompt
     prefix = "Featuring " + ", ".join(missing) + ". "
     if prompt.startswith("{"):
-        value = _layout(_decode(prompt))
+        try:
+            value = _layout(_decode(prompt))
+        except AgentError:
+            return prompt  # Preserve custom JSON without rewriting its structure.
         value["summary"]["caption"] = prefix + value["summary"]["caption"]
         return _encode(value)
     return prefix + prompt

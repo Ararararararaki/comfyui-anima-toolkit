@@ -7,6 +7,7 @@ import json
 import re
 import time
 from typing import Protocol
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
@@ -33,7 +34,9 @@ class Provider(Protocol):
 
 
 def _http_error(status: int, response_mode: str, *, error=None, model="", protocol="") -> ProviderError:
-    if status in {401, 403}:
+    if isinstance(error, dict) and any(error.get(field) in ("content_filter", "content_policy_violation") for field in ("type", "code")):
+        message = "LLM 服务的内容过滤拒绝了请求。"
+    elif status in {401, 403}:
         message = "LLM 服务拒绝认证；请检查 API key 和服务访问权限。"
     elif status == 429:
         message = "LLM 服务限流或额度不足；请稍后重试并检查账户额度。"
@@ -136,15 +139,17 @@ def _parse_sse(body: bytearray, metadata=None) -> str:
             raise ProviderError("LLM 流式服务返回了无效的 finish_reason。")
         if reason == "length":
             raise ProviderError("LLM 输出因 max_tokens 截断；请提高输出上限或缩短输入。")
-        if reason in {"content_filter", "refusal"}:
-            raise ProviderError("LLM 服务拒绝了此请求。")
+        if reason == "content_filter":
+            raise ProviderError("LLM 服务启用了内容过滤，本次结果被拒绝（content_filter）。")
+        if reason == "refusal":
+            raise ProviderError("所选 LLM 模型拒绝了此请求（refusal）。")
         if reason == "stop":
             finished = True
         delta = choice.get("delta")
         if not isinstance(delta, dict):
             raise ProviderError("LLM 流式服务未返回 delta。")
         if delta.get("refusal"):
-            raise ProviderError("LLM 服务拒绝了此请求。")
+            raise ProviderError("所选 LLM 模型拒绝了此请求（refusal）。")
         content = delta.get("content")
         if content is not None:
             if not isinstance(content, str):
@@ -218,7 +223,11 @@ class OpenAICompatibleProvider:
                 continue
             architecture = row.get("architecture")
             modalities = architecture.get("input_modalities") if isinstance(architecture, dict) else None
-            vision = "image" in modalities if isinstance(modalities, list) else None
+            if not isinstance(modalities, list) or not modalities:
+                media = row.get("modalities")
+                modalities = media.get("input") if isinstance(media, dict) else None
+            vision = (any(isinstance(item, str) and (item == "image" or item.startswith("image/"))
+                          for item in modalities) if isinstance(modalities, list) and modalities else None)
             result[row["id"]] = {"id": row["id"], "vision": vision}
         return sorted(result.values(), key=lambda row: row["id"])
 
@@ -233,7 +242,15 @@ class OpenAICompatibleProvider:
             "temperature": config["temperature"], "max_tokens": config["max_tokens"], "stream": config["stream"],
         }
         if config["disable_thinking"]:
-            payload["thinking"] = {"type": "disabled"}
+            base = urlsplit(config["base_url"])
+            if base.hostname == "opencode.ai" and base.path in {"/zen/go/v1", "/inference/go/openai/v1"}:
+                # Match Canvas: Go's Chat Completions rejects `thinking` for
+                # Grok and Gemini. DeepSeek V4 accepts the low-effort setting.
+                model = config["model"].lower()
+                if model in {"deepseek-flash", "deepseek-v4"} or model.startswith(("deepseek-v4.", "deepseek-v4-")):
+                    payload["reasoning_effort"] = "low"
+            else:
+                payload["thinking"] = {"type": "disabled"}
         # A plain-writing request owns its text format, regardless of the
         # connection's structured default. Structured callers still send schema.
         if schema is not None and config["response_mode"] == "json_schema":
@@ -273,7 +290,8 @@ class OpenAICompatibleProvider:
                         wire_payload = build_payload(payload)
                     else:
                         wire_payload = payload
-                    self.reasoning_effort = wire_payload.get("reasoning", {}).get("effort", "")
+                    self.reasoning_effort = (wire_payload.get("reasoning", {}).get("effort", "")
+                                             or wire_payload.get("reasoning_effort", ""))
                     phase, received = "等待响应头", 0
                     progress("llm_waiting")
                     endpoint = "/responses" if protocol == "responses" else "/chat/completions"
@@ -343,13 +361,15 @@ class OpenAICompatibleProvider:
             raise ProviderError("LLM 服务返回了无效的 finish_reason。")
         if choice.get("finish_reason") == "length":
             raise ProviderError("LLM 输出因 max_tokens 截断；请提高输出上限或缩短输入。")
-        if choice.get("finish_reason") in {"content_filter", "refusal"}:
-            raise ProviderError("LLM 服务拒绝了此请求。")
+        if choice.get("finish_reason") == "content_filter":
+            raise ProviderError("LLM 服务启用了内容过滤，本次结果被拒绝（content_filter）。")
+        if choice.get("finish_reason") == "refusal":
+            raise ProviderError("所选 LLM 模型拒绝了此请求（refusal）。")
         message = choice.get("message")
         if not isinstance(message, dict):
             raise ProviderError("LLM 服务未返回 message。")
         if message.get("refusal"):
-            raise ProviderError("LLM 服务拒绝了此请求。")
+            raise ProviderError("所选 LLM 模型拒绝了此请求（refusal）。")
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             raise ProviderError("LLM 服务未返回文本内容。")

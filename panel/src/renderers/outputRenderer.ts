@@ -8,6 +8,10 @@ import { CLAMP_MAX_ASPECT } from '../components/masonry'
 import { renderGenerationDetails } from './outputGenerationDetails'
 import { parseMetadataJSON } from '../services/metadataJSON'
 
+export function outputImageDragTitle(selected: boolean): string {
+  return tr(selected ? "workspace.dragACleanImageCopy" : "workspace.dragToSelectOrClickToExport")
+}
+
 // ── 状态标签定义 ──
 
 export const STATUS_DEFS: Record<string, { label: string; color: string }> = {
@@ -82,7 +86,7 @@ export function renderImageCard(file: OutputFile, meta: OutputMetadata | null, i
   const cardAspect = file.width > 0 && file.height > 0 ? file.height / file.width : 1
   const clampClass = cardAspect > CLAMP_MAX_ASPECT ? ' tall-clamped' : ''
   return `<div class="outputs-card ${isSelected ? 'selected' : ''}${file.status ? ` status-${file.status}` : ''}${masonry}${clampClass}" data-id="${escAttr(file.id)}" data-path="${escAttr(file.path)}"${sig ? ` data-sig="${escAttr(sig)}"` : ''}>
-    <div class="outputs-card-img" style="--card-ar:${arValue}" draggable="true" data-output-drag="${escAttr(file.id)}" title="${tr("workspace.dragACleanImageCopy")}">
+    <div class="outputs-card-img" style="--card-ar:${arValue}" draggable="${isSelected}" data-output-drag="${escAttr(file.id)}" title="${escAttr(outputImageDragTitle(isSelected))}">
       ${st ? `<div class="outputs-card-status-tag" style="background:${st.color}">${st.label}</div>` : ''}
       <img src="${escAttr(thumbSrc || '')}" draggable="false" data-file-id="${escAttr(file.id)}" data-file-path="${escAttr(file.path)}" data-cache-key="${escAttr(outputContentKey(file))}" data-file-version="${escAttr(sig || `${file.mtime}:${file.size}`)}" alt="${esc(file.filename)}" loading="eager">
       <div class="outputs-card-actions-top">
@@ -129,7 +133,7 @@ function renderListCard(file: OutputFile, selectedIds: Set<string>, metadataCach
       ${file.pinned ? `<span class="outputs-list-pinned">${icon('pin', 10)}</span>` : ''}
       ${st ? `<span class="outputs-list-status-dot" style="background:${st.color}" title="${st.label}"></span>` : ''}
     </div>
-    <div class="outputs-list-card-img" draggable="true" data-output-drag="${escAttr(file.id)}" title="${tr("workspace.dragACleanImageCopy")}">
+    <div class="outputs-list-card-img" draggable="${isSelected}" data-output-drag="${escAttr(file.id)}" title="${escAttr(outputImageDragTitle(isSelected))}">
       <img src="" draggable="false" data-file-id="${escAttr(file.id)}" data-file-path="${escAttr(file.path)}" data-cache-key="${escAttr(outputContentKey(file))}" data-file-version="${escAttr(JSON.stringify([root || '', file.path, file.mtime, file.size]))}" alt="${escAttr(file.filename)}" loading="lazy">
     </div>
     <div class="outputs-list-card-body">

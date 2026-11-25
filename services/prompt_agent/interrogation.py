@@ -89,6 +89,12 @@ class InterrogationService:
     def vision_config(self, choice, model=""):
         return self.runtime.model_config({"source": choice, "model": model})
 
+    def image_model_config(self, options):
+        source, model = options.get("vision_provider", "current"), options.get("vision_model", "")
+        if options.get("dsh_transport") == "agent":
+            return self.runtime.model_config({"source": source, "model": model, "dsh_transport": "agent"})
+        return self.vision_config(source, model)
+
     async def expand(self, request):
         from .image_expansion import expand_image
         from .interrogation_progress import reporter
@@ -97,6 +103,17 @@ class InterrogationService:
         options = request.get("options", {})
         if not isinstance(options, dict):
             raise AgentError("看图扩写参数必须是对象。")
+        # 「本次附加指令」以前只喂给 /edit（文生文编辑），反推/扩写这条路完全没接，
+        # 用户填了也收不到（实测：去掉内裤的指令毫无效果）。这里把它并进 options，
+        # expand_image 会以「优先于原图规范」的权重交给模型。
+        custom = request.get("custom_instructions", "")
+        if not isinstance(custom, str):
+            raise AgentError("本次附加指令必须是文字。")
+        custom = custom.strip()
+        if len(custom) > 24000:
+            raise AgentError("本次附加指令最多 24000 字")
+        if custom:
+            options = {**options, "custom_instructions": custom}
         image = (await asyncio.to_thread(prepare_image, request["image"]) if request.get("image") else None)
         row = self.observations.get(sid, request.get("observation_id", ""), image)
         progress({"stage": "expanding"})
@@ -117,15 +134,13 @@ class InterrogationService:
         else:
             profile = self.runtime.profiles.get(request.get("profile") or "anima")
         from .image_options import (filter_observation, classify_host_tag,
-                                    plan_character_operations, select_character_candidate)
+                                    reference_focus_options, select_character_candidate)
         from .image_expansion import OpenAICompatibleProvider, character_references
+        from .dsh_agent import prompt_provider
+        options = reference_focus_options(options)
         filtered, report = await asyncio.to_thread(filter_observation, row.result, options, classify_host_tag)
         model = options.get("vision_model", "")
-        config = dict(self.vision_config(options.get("vision_provider", "current"), model))
-        planning = OpenAICompatibleProvider({**config, "max_tokens": min(config.get("max_tokens", 1024), 1024)})
-        planning.on_progress = progress
-        planning.require_model_match = bool(model.strip())
-        planning.bind_session(sid + ":character-plan")
+        config = dict(self.image_model_config(options))
         identities = character_references(row.result)
         instruction = options.get("expansion_instruction", "")
         source_lookup = options.get("lookup_source_characters", True)
@@ -142,23 +157,31 @@ class InterrogationService:
                         source_warnings.append("源角色资料未确认：" + entry["query"] + "；结合原图保留可见特征，不推定人物位置。")
             except (AgentError, OSError, RuntimeError, ValueError):
                 source_warnings.append("源角色资料查询暂不可用；继续结合原图和反推标签扩写。")
-        # The image pass also detects optional identity edits. Ordinary rewrites
-        # now make one model call, with no mandatory standalone planning request.
+        # Explicit replacement already supplies the target. Only full extraction
+        # needs to discover implicit character edits in freeform instructions.
+        focus = options.get("reference_focus")
         expanded = await expand_image(row.image, filtered, profile,
             {**options, "filter_report": report, "source_identities": identities,
              "source_character_evidence": source_evidence}, config, session_id=sid, skill=skill,
-            detect_operations=True)
-        operations = expanded["character_operations"]
+            detect_operations=focus in (None, "", "full"))
+        operations = expanded.get("character_operations", [])
         queries = list(dict.fromkeys(op["target"].strip() for op in operations))
         evidence = await self.runtime.references.lookup({"tags": queries, "characters": queries}) if queries else {}
         resolved, warnings = {}, list(source_warnings)
+        planning = None
         for entry in evidence.get("characters", []):
             candidates = entry.get("candidates", [])
             exact = [c for c in candidates if entry["query"].casefold() in
                      [str(c.get(k) or "").casefold() for k in ("zh", "name", "slug", "trigger")]]
             matches = exact or candidates
-            picked = matches[0] if len(matches) == 1 else (
-                await select_character_candidate(instruction, entry["query"], matches, planning) if matches else None)
+            picked = matches[0] if len(matches) == 1 else None
+            if len(matches) > 1:
+                if planning is None:
+                    planning = prompt_provider({**config, "max_tokens": min(config.get("max_tokens", 1024), 1024)}, OpenAICompatibleProvider)
+                    planning.on_progress = progress
+                    planning.require_model_match = bool(model.strip())
+                    planning.bind_session(sid + ":character-plan")
+                picked = await select_character_candidate(instruction, entry["query"], matches, planning)
             if picked:
                 resolved[entry["query"]] = picked.get("trigger") or picked.get("slug") or picked.get("name")
             else:
@@ -167,13 +190,13 @@ class InterrogationService:
         targets = list(dict.fromkeys(resolved[query] for query in queries if resolved.get(query)))
         replacements = [op for op in operations if op["action"] == "replace"]
         remaining = [name for name in identities if not any(not op["source"] or op["source"] == name for op in replacements)]
-        effective = {**options, "reference_evidence": evidence, "filter_report": report,
-                     "source_character_evidence": source_evidence,
-                     "character_operations": operations,
-                     "requested_characters": list(dict.fromkeys(targets + (remaining if options.get("preserve_identity", True) else [])))}
-        if replacements:
-            effective.update(preserve_identity=False, replacement_characters=[resolved[op["target"]] for op in replacements if resolved.get(op["target"])])
         if operations:
+            effective = {**options, "reference_evidence": evidence, "filter_report": report,
+                         "source_character_evidence": source_evidence,
+                         "character_operations": operations,
+                         "requested_characters": list(dict.fromkeys(targets + (remaining if options.get("preserve_identity", True) else [])))}
+            if replacements:
+                effective.update(preserve_identity=False, replacement_characters=[resolved[op["target"]] for op in replacements if resolved.get(op["target"])])
             expanded = await expand_image(row.image, filtered, profile,
                                           effective, config, session_id=sid, skill=skill)
         source_summary = (f" 源角色查库 {len(identities)} 项，{sum(bool(entry.get('candidates')) for entry in source_evidence.get('characters', []))} 项取得候选资料。" if source_lookup and identities else "")
@@ -213,6 +236,8 @@ class InterrogationService:
         prepared = await asyncio.to_thread(prepare_image, request.get("image"), tensor, True)
         image, source_dimensions = prepared if isinstance(prepared, tuple) else (prepared, {})
         config = self.config.load()
+        from .image_options import auto_expand_enabled
+        auto_expand = auto_expand_enabled(options)
         if source == "local-wd14":
             on_progress({"stage": "processing"})
             from .interrogators.local_wd14 import interrogate_wd14
@@ -221,10 +246,14 @@ class InterrogationService:
             from .interrogators.hf_space import interrogate_space
             result = await interrogate_space(source, image, options, token=config["hf_token"],
                                              proxy=config["proxy"], timeout=config["timeout"], on_progress=on_progress)
+        elif auto_expand and (connection := self.image_model_config(options)).get("agent_host"):
+            # A visual expansion already reads the whole image. With no WD14
+            # pre-pass, send the reference directly to the temporary Agent.
+            result = {"source": source, "tags": [], "caption": "", "scores": {}, "categories": {}}
         else:
             on_progress({"stage": "processing"})
             from .interrogators.vision import interrogate_vision
-            connection = self.vision_config(options.get("vision_provider", "current"), options.get("vision_model", ""))
+            connection = self.image_model_config(options)
             result = await interrogate_vision(image, {**options, "profile": profile.id}, connection,
                                               session_id=request.get("session_id", ""))
         report = {}
@@ -238,7 +267,7 @@ class InterrogationService:
         result = {**result, "source_dimensions": source_dimensions, "filter_report": report, "formatted_prompt": formatted, "message": message}
         sid = request.get("session_id", "")
         result["observation_id"] = self.observations.store(sid, image, result)
-        if options.get("auto_expand"):
+        if auto_expand:
             try:
                 result = await self.expand({**request, "image": None, "observation_id": result["observation_id"]})
             except AgentError as error:

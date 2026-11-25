@@ -28,6 +28,8 @@ Multi Gallery supports **Danbooru, Civitai, Pixiv, Safebooru, yande.re and Konac
 
 ## Images and Outputs
 
+Start on an unselected thumbnail or empty space and drag to select images. Click to select a thumbnail before dragging its file out. Hold Ctrl, Cmd, or Shift to add to the selection from a selected thumbnail. New images continue to appear while background processing is paused.
+
 - **Image analysis:** read saved prompts, workflow graphs and generation parameters from PNG, JPEG and WebP, including common ComfyUI, A1111 and NovelAI metadata. Metadata presence does not guarantee that the original prompt text was recorded. Interrogation results have a separate source label.
 - **Browse:** register multiple folders, browse by folder or work/character, and combine character, work, tag and filename search terms. Browser folders need permission. Removing a source registration does not delete images.
 - **Organize:** explicitly categorize enabled folders from saved prompts. Pending processing and unrecognized characters are separate states. Optional WD14 tagging uses an installed ONNX+CSV model and configurable thresholds; missing models are not downloaded automatically.

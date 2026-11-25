@@ -372,13 +372,17 @@ def _registered() -> bool:
 #   读（状态）→ `GET /posts?tags=ordfav:<login>&limit=N` 拿回收藏的 post_id 集合，
 #                卡片据此显示已收藏态（**一次请求**，不逐张查）。
 #   读（总数）→ `GET /counts/posts.json?tags=ordfav:<login>`（`/posts.json` 不回 total）。
-#   写        → `POST /favorites`（表单 post_id + Basic Auth）/ `DELETE /favorites/<record_id>`。
-#                ⚠️ 取消收藏用的是**收藏记录 id**（不是 post_id），所以要先查出来。
+#   写        → `POST /favorites`（表单 post_id + Basic Auth）/ `DELETE /favorites/<post_id>`。
+#                ⚠️ 取消收藏的 `:id` 是 **post_id**，**不是**收藏记录 id。Danbooru 的
+#                `FavoritesController#destroy` 就是 `Favorite.find_by!(post_id: params[:id], user: CurrentUser.user)`
+#                （官方 `test/functional/favorites_controller_test.rb` 也直接 `favorite_path(post.id)`）。
+#                所以别"顺手"改成记录 id：那会拿记录 id 去当 post_id 查 → 必然 404。
+#                写之前先 GET 查一次记录**只为幂等**（记录不在 = 本来就取消过了，不该报错）。
 #
 # ⚠️ 凭据只从 data/danbooru_account.json 读；绝不进日志、绝不回给前端（只回 logged_in/username）。
 _DANBOORU_API_ROOT = "https://danbooru.donmai.us"
 _DANBOORU_FAVORITES_MINE = "/posts.json"      # ordfav: 搜索（读列表 + 读状态集合）
-_DANBOORU_FAVORITES_WRITE = "/favorites.json"  # POST 新增 / DELETE /favorites/<id>
+_DANBOORU_FAVORITES_WRITE = "/favorites.json"  # POST 新增 / GET 查记录；DELETE 见 /favorites/<post_id>
 _DANBOORU_FAVORITE_COUNTS = "/counts/posts.json"
 FAVORITES_STATE_LIMIT = 200   # 状态集合一次最多拉多少张（够覆盖一屏到几十屏）
 _danbooru_identity_lock = threading.Lock()
@@ -459,16 +463,52 @@ def _clear_danbooru_identity() -> None:
 
 
 def _favorite_write_error(status: int, body: str) -> str:
-    """把 D站 收藏接口的失败翻成人话（上限 / 重复 / 权限）。"""
+    """把 D站 收藏接口的失败翻成人话（上限 / 重复 / 权限 / 限流）。
+
+    状态语义按官方 [[help:api]]：`420 Invalid Record` / `422 Locked` / `423 Already Exists` /
+    `424 Invalid Parameters` / `429 User Throttled` / `502` / `503`。
+    ⚠️ **422 是 Locked，不是"已收藏"** —— 不能把它当幂等成功咽掉。
+    """
     text = (body or "").strip()
     lowered = text.lower()
     if "favorite limit" in lowered or "limit reached" in lowered or "maximum" in lowered:
         return "收藏已达 D站 账号上限（免费账号 200 条）：先在 D站 网站清理一些，或提升账号等级"
     if "already" in lowered or "taken" in lowered:
         return "这张图已经在你的 D站 收藏里了"
+    if status == 403:
+        # FavoritePolicy#create? = unbanned? && user.is_member?
+        return "D站 拒绝这次收藏：需要 Member 等级以上的账号（或账号被封禁/受限），先在 D站 网站确认账号状态"
+    if status == 404:
+        return "D站 找不到这条收藏（可能已在别的窗口里取消过）"
+    if status == 429:
+        # FavoritePolicy#rate_limit_for_write：8 次/分钟（有近期投票的活跃账号 60 次/分钟）
+        return "D站 限流：收藏写操作 8 次/分钟（活跃账号 60 次/分钟），等一分钟再试"
+    if status == 410:
+        return "D站 拒绝：请求超出翻页上限"
+    if status in (502, 503):
+        return f"D站 当前不可用（HTTP {status}），稍后重试"
     if not text:
         return f"D站 拒绝这次操作（HTTP {status}）"
     return f"D站 拒绝这次操作（HTTP {status}）：{text[:160]}"
+
+
+# 「本来就已经收藏了」的几种上游表现：
+#   · `423 Already Exists`（官方 help:api 的通用语义）；
+#   · `409`/`420` 且正文带唯一约束文案（`Favorite` 的 `validates :user_id, uniqueness: {scope: :post_id}`，
+#     报错原文是 "have already favorited this post"）。
+# 官方功能测试里重复 create 走的是**成功路径**（`assert_response :redirect`），HTTP 上主流是 201；
+# 这几种是留给上游版本差异/并发唯一索引的兜底，都按幂等成功处理。
+_FAVORITE_DUPLICATE_WORDS = ("already", "taken", "duplicate", "unique", "favorited")
+
+
+def _favorite_already_exists(status: int, body: str) -> bool:
+    """这次"失败"其实是「这张图本来就在收藏里」吗（⇒ 目标状态已达成，按成功返回）。"""
+    if status == 423:
+        return True
+    if status in (409, 420):
+        lowered = (body or "").lower()
+        return any(word in lowered for word in _FAVORITE_DUPLICATE_WORDS)
+    return False
 
 
 def _favorite_ids_for_user(login: str, limit: int = FAVORITES_STATE_LIMIT) -> list[str]:
@@ -1938,6 +1978,23 @@ def _put_cached_posts(request: SearchRequest, posts: list[dict[str, Any]]) -> No
             _search_cache.popitem(last=False)
 
 
+def _invalidate_favorite_search_cache(login: str = "") -> int:
+    """清掉 `ordfav:` 搜索缓存，返回清掉的条数。
+
+    为什么必须有：`_search_cache` 的 TTL 是 `CACHE_TTL_SECONDS`（30 秒），而「我的收藏」列表
+    走的就是 `ordfav:<login>` 这条**普通搜索**链路。写收藏成功后不清它，刚收藏/刚取消的图最多
+    30 秒内不会在列表里出现 —— 用户看到的就是"收藏了却找不到"。
+    `/anima/danbooru/favorites` 本身不缓存（`_favorite_ids_for_user` / `_favorite_total` 每次直连），
+    所以只需要动这张表。
+    """
+    token = (f"ordfav:{login}" if login else "ordfav:").strip().lower()
+    with _cache_lock:
+        keys = [key for key in list(_search_cache) if token in str(key[0] or "").lower()]
+        for key in keys:
+            _search_cache.pop(key, None)
+    return len(keys)
+
+
 def _fetch_posts(request: SearchRequest) -> tuple[list[dict[str, Any]], bool, bool]:
     """返回 (posts, cached, slow_window_used)。
 
@@ -2140,8 +2197,11 @@ async def anima_danbooru_favorites_state(request: web.Request) -> web.Response:
         "favorite_limit": int(identity.get("favorite_limit") or 0),
         "total": known_total,
         "ids": ids,
-        # ids 是"最近 N 张"的窗口：拉满了就说明可能还有更早的收藏没覆盖到
-        "partial": len(ids) >= state_limit,
+        # 两种"没同步全"都要如实上报，只判第一种会把第二种静默成 partial:false：
+        #   ① 窗口拉满（len(ids) >= limit）⇒ 更早的收藏没进来；
+        #   ② total > len(ids)  ⇒ 这次 ids 少拿了（搜索被限流/返回空，或部分图当前账号看不到）。
+        # 漏报 ② 时前端会拿到 partial:false 并对用户说"已全部同步"，而卡片上却是 ☆。
+        "partial": len(ids) >= state_limit or (total >= 0 and total > len(ids)),
         "query_tag": f"ordfav:{username}",
     })
 
@@ -2175,10 +2235,16 @@ async def anima_danbooru_favorite_toggle(request: web.Request) -> web.Response:
         if action == "add":
             resp = _danbooru_request("POST", _DANBOORU_FAVORITES_WRITE,
                                      data={"post_id": str(post_id)}, auth=auth, timeout=20)
-            if resp.status_code in (200, 201):
+            if resp.status_code in (200, 201, 204):
+                return {"ok": True, "favorite": True}
+            if _favorite_already_exists(resp.status_code, resp.text):
+                # 连点 / 另一个窗口已经收藏过 ⇒ 目标状态已达成，按幂等成功返回，
+                # 不要把"本来就在收藏里"当成红错误弹给用户。
                 return {"ok": True, "favorite": True}
             return {"ok": False, "error": _favorite_write_error(resp.status_code, resp.text)}
-        # 先确认当前账号的收藏是否存在；Danbooru DELETE 路径使用 post_id。
+        # 先确认当前账号的收藏是否存在。
+        # ⚠️ DELETE 的 `:id` 是 **post_id**（见文件头 375-377 行的上游证据），所以下面必须传 post_id；
+        #    这里查出来的 `record["id"]`（收藏记录 id）**只用来判断"是否已收藏"**，绝不进 URL。
         user_id = int((_danbooru_identity() or {}).get("id") or 0)
         if not user_id:
             return {"ok": False, "error": "拿不到 D站 账号 id（确认已登录且网络可用）后重试"}
@@ -2204,6 +2270,9 @@ async def anima_danbooru_favorite_toggle(request: web.Request) -> web.Response:
         resp = _danbooru_request("DELETE", f"/favorites/{post_id}.json", auth=auth, timeout=20)
         if resp.status_code in (200, 204):
             return {"ok": True, "favorite": False}
+        if resp.status_code == 404:
+            # 预检到真正 DELETE 之间那条收藏没了（另一个窗口/网页端先取消）⇒ 幂等成功
+            return {"ok": True, "favorite": False}
         return {"ok": False, "error": _favorite_write_error(resp.status_code, resp.text)}
 
     try:
@@ -2212,8 +2281,10 @@ async def anima_danbooru_favorite_toggle(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(error)}, status=502)
     if not result.get("ok"):
         return web.json_response({"ok": False, "error": result.get("error") or "收藏失败"}, status=400)
-    # 写成功：清掉身份缓存，让下一次 /favorites 拿到刷新后的计数
+    # 写成功：清掉身份缓存 + `ordfav:` 搜索缓存，让下一次 /favorites 与「我的收藏」列表立即反映新状态。
+    # （前者管 favorite_count / user_id，后者管 30 秒 TTL 的收藏列表——不清就会"收藏了却找不到"。）
     _clear_danbooru_identity()
+    _invalidate_favorite_search_cache(auth[0])
     return web.json_response({"ok": True, "favorite": bool(result.get("favorite")), "post_id": post_id})
 
 

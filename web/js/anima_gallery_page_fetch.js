@@ -67,5 +67,7 @@ export async function fetchGalleryPage(ui, options, signal) {
     posts: result.posts, groups: null, nextCursor: null, cursor: "",
     status: result.status, query: result.query, searchQuery: result.searchQuery,
     settings: { filters: result.filters }, account: result.account,
+    // 页面语义必须转发：收藏模式本地筛选把整页滤空不等于「已到底」（G2）。
+    exhausted: result.exhausted, localExcluded: result.localExcluded,
   };
 }

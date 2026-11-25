@@ -155,3 +155,36 @@ class ConnectionManager:
         config["api_key"] = ("" if update.get("clear_api_key") else update.get("api_key") or stored.get("api_key", ""))
         models = await OpenAICompatibleProvider(validate_config(config)).list_models()
         return {"ok": True, "models": models, "message": "已成功读取模型列表；尚未发起生成请求。"}
+
+    async def model_catalog(self, source="current"):
+        if source == "current":
+            source = self.runtime.preferences()["provider_source"]
+        if not isinstance(source, str):
+            raise AgentError("模型连接必须是字符串。")
+        if not source.startswith("dsh-"):
+            config = self.runtime.model_config({"source": source})
+            return {"models": await OpenAICompatibleProvider(config).list_models()}
+        try:
+            info = self.runtime.native_source.describe(source)
+        except AgentError:
+            if source != "dsh-active":
+                raise
+            catalog = (await self.runtime.native.catalog())["capabilities"].get("models", {})
+            provider = catalog.get("default", {}).get("provider")
+            return {"models": [{"id": model["id"], "vision": None}
+                               for group in catalog.get("groups", []) if group.get("id") == provider
+                               for model in group.get("models", [])]}
+        configured_ids = set(info.get("models", []))
+        configured = [{"id": model, "vision": None, "dsh_configured": True} for model in info.get("models", [])]
+        from .native_config import transport_options
+        config = self.runtime.native_source.resolve_for_listing(
+            source, transport_options(self.runtime.config.load()))
+        try:
+            live = await OpenAICompatibleProvider(config).list_models()
+        except AgentError as error:
+            return {"models": configured, "catalog_source": "configured",
+                    "warning": "在线模型列表暂不可用，已保留 DSH 配置中的模型。" + str(error)}
+        merged = {model["id"]: model for model in configured}
+        merged.update({model["id"]: {**model, "dsh_configured": model["id"] in configured_ids} for model in live})
+        return {"models": sorted(merged.values(), key=lambda model: model["id"]),
+                "catalog_source": "service"}

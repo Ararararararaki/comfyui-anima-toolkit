@@ -553,16 +553,20 @@ export const workspaceMessages = {
     "en": "Drag"
   },
   "workspace.selectImagesByRectangleImageGridOnly": {
-    "zh": "框选图片（仅网格区域）",
-    "en": "Select images by rectangle (image grid only)"
+    "zh": "从未选中图片或空白处开始拖选",
+    "en": "Drag from an unselected image or empty space to select"
   },
   "workspace.clearSelection": {
     "zh": "取消所有选中",
     "en": "Clear selection"
   },
   "workspace.rectangleSelectionOnlyAffectsTheImageGrid": {
-    "zh": "💡 拖拽框选只作用于图片网格区域，不影响目录树和工具栏",
-    "en": "Rectangle selection only affects the image grid, leaving the folder tree and toolbar available."
+    "zh": "拖动已选中的缩略图可拖出图片。按住 Ctrl、⌘ 或 Shift 拖动可继续加选。",
+    "en": "Drag a selected thumbnail to export it. Hold Ctrl, Cmd, or Shift while dragging to add to the selection."
+  },
+  "workspace.dragToSelectOrClickToExport": {
+    "zh": "拖动可选图，点击选中后可拖出",
+    "en": "Drag to select. Click first to drag the image out."
   },
   "workspace.thisImageHasNoLoraData": {
     "zh": "该图片无 LoRA 数据",
@@ -805,8 +809,8 @@ export const workspaceMessages = {
     "en": "Generating images; waiting for idle"
   },
   "workspace.lowMemoryWaitingToRecover": {
-    "zh": "内存不足，等待恢复",
-    "en": "Low memory; waiting to recover"
+    "zh": "可用内存偏低，后台整理暂停 · 新图照常更新",
+    "en": "Background processing paused due to low available memory. New images still appear."
   },
   "workspace.invalidResponseFromLocalClassification": {
     "zh": "本地分类返回格式无效",

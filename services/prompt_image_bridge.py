@@ -22,6 +22,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import threading
 import weakref
 
@@ -323,7 +324,12 @@ class PromptImageBridge:
                     document = bridge.dependency_document(prompt)
                     if extra_pnginfo is not None and not isinstance(extra_pnginfo, collections.abc.Mapping):
                         return extra_pnginfo
-                    return dict(extra_pnginfo or {}, **{PNG_FIELD: document})
+                    merged = dict(extra_pnginfo or {}, **{PNG_FIELD: document})
+                    if 'parameters' not in merged:
+                        parameters = bridge.standard_parameters(document, prompt)
+                        if parameters:
+                            merged['parameters'] = parameters
+                    return merged
                 merged = bridge._guard('PNG execution document', merge)
                 return previous(png_bytes, prompt, merged if merged is not None else extra_pnginfo)
             with _REGISTRY_LOCK:
@@ -633,7 +639,43 @@ class PromptImageBridge:
                                TypeError("extra_pnginfo is %s" % type(current).__name__))
             return None
         merged[PNG_FIELD] = document
+        if 'parameters' not in merged:
+            parameters = self._guard('standard prompt metadata', lambda: self.standard_parameters(
+                document, read_argument(previous, args, kwargs, 'prompt')))
+            if parameters:
+                merged['parameters'] = parameters
         return _replace_argument(previous, args, kwargs, "extra_pnginfo", merged)
+
+    def standard_parameters(self, document, prompt):
+        """Public A1111/Civitai infotext, sourced ONLY from observed text.
+
+        Keep the full graph and provenance too. Never replace another saver's
+        parameters, invent sampling settings, or execute any graph node.
+        """
+        if not isinstance(prompt, dict):
+            return None
+        decode = getattr(self._codec(), 'decode_record', None)
+        public = decode(document) if callable(decode) else None
+        if not public or not public.get('prompt'):
+            return None
+        stages = document.get('stages', [])
+        if not stages or not isinstance(prompt, dict):
+            return None
+        node = prompt.get(stages[-1].get('nodeId'), {})
+        inputs = node.get('inputs', {}) if isinstance(node, dict) else {}
+        steps = inputs.get('steps')
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
+            return None
+        fields = ['Steps: ' + str(steps)]
+        for name, key in [('CFG scale', 'cfg'), ('Seed', 'seed')]:
+            value = inputs.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                fields.append(name + ': ' + str(value))
+        for name, key in [('Sampler', 'sampler_name'), ('Scheduler', 'scheduler')]:
+            value = inputs.get(key)
+            if isinstance(value, str) and value and len(value) < 128 and not any(c in value for c in ',\r\n'):
+                fields.append(name + ': ' + value)
+        return public['prompt'] + '\nNegative prompt: ' + public.get('negativePrompt', '') + '\n' + ', '.join(fields)
 
     # -- diagnostics ------------------------------------------------------
     def _guard(self, label, func):

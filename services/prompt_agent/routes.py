@@ -101,6 +101,25 @@ def register_routes(routes, runtime_getter=get_runtime) -> None:
     async def edit(request):
         return await runtime_getter().execution.execute("edit", await body(request))
 
+    async def expansion_presets(request):
+        store = runtime_getter().expansion_presets
+        if request.method == "GET":
+            return {"presets": store.all()}
+        data = await body(request)
+        if not isinstance(data.get("instructions"), str) or not data["instructions"].strip():
+            raise AgentError("请填写扩写要求")
+        return store.save({**data, "mode": "replace"})
+
+    async def delete_expansion_preset(request):
+        # Same browser-origin protection as other settings mutations, including DELETE.
+        origin = request.headers.get("Origin")
+        if origin:
+            from urllib.parse import urlsplit
+            if urlsplit(origin).netloc != request.host:
+                raise web.HTTPForbidden()
+        runtime_getter().expansion_presets.delete(request.match_info["preset_id"])
+        return {"ok": True}
+
     async def interrogate(request):
         return await runtime_getter().execution.execute("interrogate", await body(request))
 
@@ -119,25 +138,8 @@ def register_routes(routes, runtime_getter=get_runtime) -> None:
         return await runtime_getter().references.lookup({"tags": [], "characters": queries})
 
     async def vision_models(request):
-        from .providers import OpenAICompatibleProvider
         data = await body(request)
-        runtime = runtime_getter()
-        source = data.get("source", "current")
-        if source == "current":
-            source = runtime.preferences()["provider_source"]
-        if isinstance(source, str) and source.startswith("dsh-"):
-            try:
-                info = runtime.native_source.describe(source)
-                return {"models": [{"id": model, "vision": None} for model in info.get("models", [])]}
-            except AgentError:
-                if source != "dsh-active":
-                    raise
-                catalog = (await runtime.native.catalog())["capabilities"].get("models", {})
-                provider = catalog.get("default", {}).get("provider")
-                return {"models": [{"id": model["id"], "vision": None} for group in catalog.get("groups", [])
-                                   if group.get("id") == provider for model in group.get("models", [])]}
-        config = runtime.interrogation.vision_config(data.get("source", "current"))
-        return {"models": await OpenAICompatibleProvider(config).list_models()}
+        return await runtime_getter().connections.model_catalog(data.get("source", "current"))
 
     async def interrogation_config(request):
         return runtime_getter().interrogation.config.save(await body(request))
@@ -206,6 +208,9 @@ def register_routes(routes, runtime_getter=get_runtime) -> None:
     routes.post(PREFIX + "/native/session/{session_id}/cancel")(endpoint(native_cancel))
     routes.post(PREFIX + "/presets")(endpoint(presets))
     routes.delete(PREFIX + "/presets/{preset_id}")(endpoint(delete_preset))
+    routes.get(PREFIX + "/expansion-presets")(endpoint(expansion_presets))
+    routes.post(PREFIX + "/expansion-presets")(endpoint(expansion_presets))
+    routes.delete(PREFIX + "/expansion-presets/{preset_id}")(endpoint(delete_expansion_preset))
     routes.post(PREFIX + "/edit")(endpoint(edit))
     routes.post(PREFIX + "/interrogate")(endpoint(interrogate))
     routes.post(PREFIX + "/accept-interrogation")(endpoint(accept_interrogation))

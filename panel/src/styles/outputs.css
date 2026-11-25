@@ -1147,6 +1147,11 @@
   z-index: 10000;
   min-width: 180px;
   max-width: 300px;
+  max-height: calc(100dvh - 16px);
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   background: var(--bg3);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1170,7 +1175,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 6px 10px;
   border-radius: 6px;
   font-size: 13px;
   color: var(--text);

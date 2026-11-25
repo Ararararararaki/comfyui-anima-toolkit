@@ -19,7 +19,7 @@ export interface ParsedMetadata extends Partial<OutputGenerationDetails> {
 }
 
 // v12: also recover Easy-Use imageSave's actual saved sampling branch.
-export const PARSER_VERSION = 13
+export const PARSER_VERSION = 14
 export const safeParseJSON = (text: string): any | null => parseMetadataJSON(text, true)
 
 export function isComfyGraph(value: any): boolean {
@@ -264,6 +264,16 @@ export function parseOutputMetadataRaw(container: ImageMetadataContainer, source
     if (warning) result.promptWarnings = [warning, ...(result.promptWarnings || [])]
   }
   const applied = applyPromptRecord(result, record)
+  if (graph && !applied.prompt) {
+    const standard = parseGenerationFields(raw)
+    if (standard?.prompt) {
+      applied.prompt = standard.prompt
+      applied.negativePrompt = standard.negativePrompt || ''
+      applied.promptStages = standard.promptStages || []
+      applied.promptStatus = 'partial'
+      applied.promptWarnings = [...(applied.promptWarnings || []), '正文来自图片内保存的标准生成元数据；未与工作流运行分支交叉核验']
+    }
+  }
   if (filenameId && record && !applied.prompt && staticPrompt) applied.identityPrompt = staticPrompt
   return applied
 }

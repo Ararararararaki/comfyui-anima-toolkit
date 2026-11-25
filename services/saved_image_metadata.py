@@ -115,6 +115,14 @@ def parse_saved_metadata(raw, *, status='present', image_format='unknown', warni
     else:
         result.update(parse_generation_fields(normalized) or {})
         _apply_record(result, record)
+    if graph is not None and not result['prompt']:
+        standard = parse_generation_fields(normalized)
+        if standard and standard.get('prompt'):
+            for key in ('prompt', 'negativePrompt', 'promptStages'):
+                result[key] = standard.get(key, [] if key == 'promptStages' else '')
+            result['promptStatus'] = 'partial'
+            result['promptWarnings'] = [*result.get('promptWarnings', []),
+                '正文来自图片内保存的标准生成元数据；未与工作流运行分支交叉核验']
     result['hasPrompt'] = bool(result['prompt'])
     if not record and graph is not None and not result['prompt'] and result['promptStatus'] == 'ambiguous':
         result['identityPrompt'] = graph_identity_prompt(graph)

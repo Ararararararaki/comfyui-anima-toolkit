@@ -23,6 +23,14 @@
     }
   },
   "characters": {
+    "deniawutheringwaves": {
+      "t": "denia (wuthering waves)",
+      "s": "wutheringwaves",
+      "zh": ["达妮娅", "达妮娅 (鸣潮)", "丹雅 (鸣潮)"],
+      "category": 4,
+      "features": ["ahoge", "blue_eyes", "hair_intakes", "pink_hair"],
+      "source_url": "https://danbooru.donmai.us/wiki_pages/denia_(wuthering_waves)"
+    },
     "violabangdream": {
       "t": "viola (bang dream!)",
       "s": "bangdreamyumemita",

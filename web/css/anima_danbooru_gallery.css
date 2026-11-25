@@ -401,6 +401,11 @@
 .adg-info { color: var(--adg-fg-soft, #aeb1bd); }
 .adg-status { min-height: 17px; color: var(--adg-fg-soft, #8e94a7); }
 .adg-status[data-tone="error"] { color: #ff8b8b; }
+/* 状态条里的可操作出路（如「清空筛选看全部收藏」「重试读取收藏」）：跟随宿主主题变量，
+   不能硬编码灰阶 —— 浅色主题下会看不见。 */
+.adg-status-action { margin-left: 2px; padding: 1px 8px; border: 1px solid var(--adg-line, rgba(168, 149, 255, .45)); border-radius: 999px; color: var(--adg-fg, #e5dfff); background: var(--adg-tint, rgba(139, 92, 246, .16)); font-size: 11px; line-height: 1.5; cursor: pointer; }
+.adg-status-action:hover { background: rgba(139, 92, 246, .3); }
+.adg-status-action:disabled { opacity: .55; cursor: default; }
 .adg-batch-panel { display: flex; min-width: 0; flex: 0 0 auto; flex-direction: column; gap: 4px; max-height: 132px; overflow: auto; padding: 6px; border: 1px solid var(--adg-line, rgba(168, 149, 255, .3)); border-radius: var(--adg-r, 8px); color: var(--adg-fg, #cfc9e8); background: var(--adg-tint, rgba(91, 71, 170, .12)); }
 .adg-batch-panel[hidden] { display: none; }
 .adg-batch-message,
@@ -561,6 +566,7 @@
       把含该字符串的规则插到 443 行之前会让切片提前结束、丢掉 .adg-card-actions 的断言 → 假红。 */
 .adg-prompt-tooltip.is-danbooru { pointer-events: auto; }
 .adg-prompt-tooltip.adg-hover-preview {
+  box-sizing: border-box;
   pointer-events: auto;
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - 24px);
@@ -580,6 +586,13 @@
 .adg-hover-header strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .adg-hover-header button { flex: 0 0 auto; padding: 4px 7px; border: 1px solid var(--adg-line); border-radius: 5px; color: inherit; background: var(--adg-tint); font: inherit; cursor: pointer; }
 .adg-hover-header button:hover, .adg-hover-header button:focus-visible { background: var(--adg-tint-strong); border-color: var(--adg-accent); }
+.adg-hover-header, .adg-hover-actions { flex-shrink: 0; }
+.adg-hover-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 9px; border-bottom: 1px solid var(--adg-line); }
+.adg-hover-actions[hidden] { display: none; }
+.adg-hover-actions button { min-height: 36px; padding: 7px 12px; border: 1px solid var(--adg-line); border-radius: 6px; background: var(--adg-tint); color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+.adg-hover-actions button:hover, .adg-hover-actions button:focus-visible { border-color: var(--adg-accent); background: var(--adg-tint-strong); outline: 2px solid var(--adg-accent); outline-offset: 1px; }
+.adg-hover-actions button:disabled { opacity: .55; cursor: default; }
+.adg-hover-actions button.is-favorited, .adg-hover-actions button.is-matched { border-color: var(--adg-accent); background: var(--adg-tint-strong); }
 .adg-hover-body { display: flex; min-width: 0; min-height: 0; height: min(480px, calc(100vh - 80px)); }
 .adg-hover-media { position: relative; flex: 1 1 54%; min-width: 0; min-height: 0; padding: 0; border: 0; border-radius: 0; cursor: pointer; background: var(--comfy-input-bg, #17171d); }
 .adg-hover-media.is-selected, .adg-hover-media:focus-visible { outline: 2px solid var(--adg-accent); outline-offset: -2px; }
@@ -763,6 +776,10 @@
 .adg-preset-pick[data-manual="1"] { border-left: 2px solid var(--adg-accent); }
 .adg-preset-pick[data-manual="1"] .adg-preset-row-meta { color: var(--adg-accent-strong); }
 .adg-image-preview { max-width: 90vw; max-height: 90vh; object-fit: contain; border-radius: 8px; box-shadow: 0 20px 50px rgba(0,0,0,.6); }
+.adg-image-preview-overlay { grid-template-rows: minmax(0, 1fr) auto; gap: 8px; }
+.adg-image-preview-overlay .adg-image-preview { max-height: 100%; }
+.adg-image-preview-actions { display: flex; justify-content: center; gap: 8px; }
+.adg-image-preview-actions button { padding: 6px 12px; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   .adg-dropdown-chevron,
   .adg-card,
